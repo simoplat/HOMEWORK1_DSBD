@@ -1,0 +1,40 @@
+# Users service and its PostgreSQL database
+name: paper-trading
+
+services:
+  users:
+    build: ./users
+    image: users:1.1
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD:?set it in .env}@db-users:5432/${POSTGRES_DB:?set it in .env}
+    networks:
+      - users-db
+    depends_on:
+      db-users:
+        condition: service_healthy
+    restart: on-failure
+
+  db-users:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set it in .env}
+    volumes:
+      - users-data:/var/lib/postgresql/data
+    networks:
+      - users-db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+networks:
+  users-db:
+
+volumes:
+  users-data:
