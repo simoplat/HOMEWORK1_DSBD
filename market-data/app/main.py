@@ -1,0 +1,271 @@
+import os
+import logging
+from contextlib import asynccontextmanager
+import httpx
+import yfinance as yf
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import FastAPI, Depends, HTTPException, Query, status
+from sqlalchemy import select, func
+from sqlalchemy.orm import Session
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from .database import Base, engine, SessionLocal, get_db
+from .models import WatchlistItem, DailyPrice
+from .schemas import WatchlistRequest, OHLCVResponse, AveragePriceResponse
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [MARKET-DATA] %(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
+
+
+# --- Funzioni di raccolta da Yahoo Finance ---
+
+def fetch_and_store_prices(symbol: str, period: str = "5d") -> int:
+    """Scarica i dati OHLCV da yfinance e li salva in modo idempotente (1 riga per symbol e date)."""
+    sym = symbol.upper().strip()
+    try:
+        ticker = yf.Ticker(sym)
+        hist = ticker.history(period=period, interval="1d", auto_adjust=False)
+    except Exception as e:
+        logger.error(f"Errore download yfinance per {sym}: {e}")
+        return 0
+
+    if hist.empty:
+        logger.warning(f"Nessun dato restituito da yfinance per {sym}")
+        return 0
+
+    rows_saved = 0
+    with SessionLocal() as db:
+        for idx, row in hist.iterrows():
+            trade_date = idx.date()
+            stmt = pg_insert(DailyPrice).values(
+                symbol=sym,
+                date=trade_date,
+                open=float(row["Open"]),
+                high=float(row["High"]),
+                low=float(row["Low"]),
+                close=float(row["Close"]),
+                volume=int(row["Volume"]),
+            ).on_conflict_do_update(
+                index_elements=["symbol", "date"],
+                set_={
+                    "open": float(row["Open"]),
+                    "high": float(row["High"]),
+                    "low": float(row["Low"]),
+                    "close": float(row["Close"]),
+                    "volume": int(row["Volume"]),
+                },
+            )
+            db.execute(stmt)
+            rows_saved += 1
+        db.commit()
+
+    logger.info(f"Salvate/aggiornate {rows_saved} righe per {sym} (period={period})")
+    return rows_saved
+
+
+def collect_all_watched_symbols():
+    """Job giornaliero: raccoglie i prezzi di tutti i simboli unici presenti nelle watchlist."""
+    logger.info("Avvio raccolta giornaliera prezzi watchlist...")
+    with SessionLocal() as db:
+        symbols = db.execute(select(WatchlistItem.symbol).distinct()).scalars().all()
+
+    if not symbols:
+        logger.info("Nessun simbolo presente nelle watchlist.")
+        return
+
+    for sym in symbols:
+        fetch_and_store_prices(sym, period="5d")
+    logger.info("Raccolta giornaliera completata.")
+
+
+# --- Lifespan (creazione tabelle + avvio scheduler alle 22:15 ora italiana) ---
+
+scheduler = BackgroundScheduler(timezone="Europe/Rome")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    # NYSE chiude alle 22:00 ora italiana -> raccolta ogni giorno alle 22:15
+    scheduler.add_job(collect_all_watched_symbols, "cron", hour=22, minute=15, id="daily_collection", replace_existing=True)
+    scheduler.start()
+    logger.info("Scheduler avviato (raccolta giornaliera alle 22:15 Europe/Rome).")
+    yield
+    scheduler.shutdown()
+
+
+app = FastAPI(title="Market Data Service", lifespan=lifespan)
+
+
+# --- Helper verifica utente ---
+
+def verify_user_exists(email: str):
+    try:
+        resp = httpx.get(f"{USERS_SERVICE_URL}/users/{email.lower()}", timeout=3.0)
+    except httpx.RequestError as e:
+        logger.error(f"Servizio users non raggiungibile: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Servizio users temporaneamente non disponibile",
+        )
+    if resp.status_code == 404:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Utente non trovato")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Errore nella verifica utente")
+
+
+# --- Endpoint Watchlist ---
+
+@app.post("/watchlist", status_code=status.HTTP_201_CREATED)
+def add_to_watchlist(item: WatchlistRequest, db: Session = Depends(get_db)):
+    email = item.user_email.lower().strip()
+    sym = item.symbol.upper().strip()
+
+    # 1. Verifica che l'utente esista su users
+    verify_user_exists(email)
+
+    # 2. Inserisce nella watchlist (idempotente se già presente)
+    stmt = pg_insert(WatchlistItem).values(user_email=email, symbol=sym).on_conflict_do_nothing()
+    db.execute(stmt)
+    db.commit()
+
+    # 3. Se non abbiamo ancora storico per questo simbolo, scarica gli ultimi 30 giorni
+    existing_count = db.execute(
+        select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
+    ).scalar()
+
+    if existing_count == 0:
+        rows = fetch_and_store_prices(sym, period="1mo")
+        if rows == 0:
+            # Rimuove dalla watchlist se il simbolo non esiste su Yahoo Finance
+            db.query(WatchlistItem).filter_by(user_email=email, symbol=sym).delete()
+            db.commit()
+            raise HTTPException(status_code=400, detail=f"Simbolo '{sym}' non valido o nessun dato disponibile")
+
+    return {"user_email": email, "symbol": sym, "status": "added"}
+
+
+@app.get("/watchlist/{email}")
+def get_watchlist(email: str, db: Session = Depends(get_db)):
+    email_clean = email.lower().strip()
+    verify_user_exists(email_clean)
+    symbols = db.execute(
+        select(WatchlistItem.symbol).where(WatchlistItem.user_email == email_clean)
+    ).scalars().all()
+    return {"user_email": email_clean, "symbols": list(symbols)}
+
+
+@app.delete("/watchlist/{email}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_from_watchlist(email: str, symbol: str, db: Session = Depends(get_db)):
+    deleted = db.query(WatchlistItem).filter_by(
+        user_email=email.lower().strip(),
+        symbol=symbol.upper().strip()
+    ).delete()
+    db.commit()
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
+
+
+# --- Endpoint Prezzi (usati da Client e da Orders) ---
+
+@app.get("/prices/{symbol}/latest", response_model=OHLCVResponse)
+def get_latest_price(symbol: str, db: Session = Depends(get_db)):
+    """Restituisce l'ultima giornata disponibile con simbolo, data e tutti i valori OHLCV."""
+    sym = symbol.upper().strip()
+    row = db.execute(
+        select(DailyPrice)
+        .where(DailyPrice.symbol == sym)
+        .order_by(DailyPrice.date.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nessun prezzo disponibile per {sym}",
+        )
+
+    return OHLCVResponse(
+        symbol=row.symbol,
+        date=row.date,
+        open=row.open,
+        high=row.high,
+        low=row.low,
+        close=row.close,
+        volume=row.volume,
+    )
+
+
+@app.get("/prices/{symbol}/history", response_model=list[OHLCVResponse])
+def get_price_history(
+    symbol: str,
+    days: int = Query(30, gt=0, le=365, description="Numero di giornate storiche da restituire"),
+    db: Session = Depends(get_db),
+):
+    """Restituisce lo storico recente (es. ultimi 30 giorni) con tutti i valori OHLCV per il simbolo."""
+    sym = symbol.upper().strip()
+    rows = db.execute(
+        select(DailyPrice)
+        .where(DailyPrice.symbol == sym)
+        .order_by(DailyPrice.date.desc())
+        .limit(days)
+    ).scalars().all()
+
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nessun dato storico disponibile per {sym}",
+        )
+
+    return [
+        OHLCVResponse(
+            symbol=r.symbol,
+            date=r.date,
+            open=r.open,
+            high=r.high,
+            low=r.low,
+            close=r.close,
+            volume=r.volume,
+        )
+        for r in rows
+    ]
+
+
+@app.get("/prices/{symbol}/average", response_model=AveragePriceResponse)
+def get_average_close(
+    symbol: str,
+    days: int = Query(..., gt=0, le=365, description="Numero N di giorni di borsa"),
+    db: Session = Depends(get_db),
+):
+    """Restituisce la media delle chiusure degli ultimi N giorni disponibili."""
+    sym = symbol.upper().strip()
+    closes = db.execute(
+        select(DailyPrice.close)
+        .where(DailyPrice.symbol == sym)
+        .order_by(DailyPrice.date.desc())
+        .limit(days)
+    ).scalars().all()
+
+    if not closes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nessun dato storico disponibile per {sym}",
+        )
+
+    avg = sum(closes) / len(closes)
+    return AveragePriceResponse(
+        symbol=sym,
+        days_requested=days,
+        days_used=len(closes),
+        average_close=round(avg, 4),
+    )
+
+
+# --- Endpoint manuale per forzare la raccolta in fase di test/demo ---
+
+@app.post("/collect")
+def trigger_manual_collection():
+    collect_all_watched_symbols()
+    return {"status": "collection completed"}

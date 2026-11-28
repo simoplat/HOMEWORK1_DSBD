@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+sqlalchemy
+psycopg[binary]
+yfinance
+httpx
+apscheduler

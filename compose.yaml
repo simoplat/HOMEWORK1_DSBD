@@ -1,4 +1,3 @@
-# Users service and its PostgreSQL database
 name: paper-trading
 
 services:
@@ -10,9 +9,26 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD:?set it in .env}@db-users:5432/${POSTGRES_DB:?set it in .env}
     networks:
-      - users-db
+      - services-net
+      - users-net
     depends_on:
       db-users:
+        condition: service_healthy
+    restart: on-failure
+
+  market-data:
+    build: ./market-data
+    image: market-data:1.1
+    ports:
+      - "8002:8002"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${MARKET_DB_USER:?set it in .env}:${MARKET_DB_PASSWORD:?set it in .env}@db-market-data:5432/${MARKET_DB_NAME:?set it in .env}
+      USERS_SERVICE_URL: http://users:8001
+    networks:
+      - services-net
+      - market-data-net
+    depends_on:
+      db-market-data:
         condition: service_healthy
     restart: on-failure
 
@@ -25,7 +41,24 @@ services:
     volumes:
       - users-data:/var/lib/postgresql/data
     networks:
-      - users-db
+      - users-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  db-market-data:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${MARKET_DB_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${MARKET_DB_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${MARKET_DB_NAME:?set it in .env}
+    volumes:
+      - market-data-vol:/var/lib/postgresql/data
+    networks:
+      - market-data-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -34,7 +67,12 @@ services:
       start_period: 10s
 
 networks:
-  users-db:
+  services-net:
+  users-net:
+    internal: true
+  market-data-net:
+    internal: true
 
 volumes:
   users-data:
+  market-data-vol:
