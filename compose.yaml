@@ -8,6 +8,7 @@ services:
       - "8001:8001"
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD:?set it in .env}@db-users:5432/${POSTGRES_DB:?set it in .env}
+      PORTFOLIO_SERVICE_URL: http://portfolio:8003
     networks:
       - services-net
       - users-net
@@ -66,13 +67,92 @@ services:
       retries: 5
       start_period: 10s
 
+  portfolio:
+    build: ./portfolio
+    image: portfolio:1.0
+    ports:
+      - "8003:8003"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:?set it in .env}:${PORTFOLIO_DB_PASSWORD:?set it in .env}@db-portfolio:5432/${PORTFOLIO_DB_NAME:?set it in .env}
+      USERS_SERVICE_URL: http://users:8001
+      INITIAL_CASH: "10000"
+      GRPC_PORT: "50051"
+    networks:
+      - services-net
+      - portfolio-net
+    depends_on:
+      db-portfolio:
+        condition: service_healthy
+    restart: on-failure
+
+  orders:
+    build: ./orders
+    image: orders:1.0
+    ports:
+      - "8004:8004"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:?set it in .env}:${ORDERS_DB_PASSWORD:?set it in .env}@db-orders:5432/${ORDERS_DB_NAME:?set it in .env}
+      USERS_SERVICE_URL: http://users:8001
+      MARKET_DATA_SERVICE_URL: http://market-data:8002
+      PORTFOLIO_GRPC: portfolio:50051
+    networks:
+      - services-net
+      - orders-net
+    depends_on:
+      db-orders:
+        condition: service_healthy
+      portfolio:
+        condition: service_started
+    restart: on-failure
+
+
+  db-portfolio:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${PORTFOLIO_DB_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${PORTFOLIO_DB_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${PORTFOLIO_DB_NAME:?set it in .env}
+    volumes:
+      - portfolio-data:/var/lib/postgresql/data
+    networks:
+      - portfolio-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  db-orders:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${ORDERS_DB_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${ORDERS_DB_NAME:?set it in .env}
+    volumes:
+      - orders-data:/var/lib/postgresql/data
+    networks:
+      - orders-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
 networks:
   services-net:
   users-net:
     internal: true
   market-data-net:
     internal: true
+  portfolio-net:
+    internal: true
+  orders-net:
+    internal: true
 
 volumes:
   users-data:
   market-data-vol:
+  portfolio-data:
+  orders-data:

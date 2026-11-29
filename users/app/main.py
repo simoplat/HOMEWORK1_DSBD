@@ -14,6 +14,8 @@ Database non raggiungibile: 503 su tutti gli endpoint.
 import asyncio
 import logging
 import uuid
+import os
+import httpx
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
@@ -49,6 +51,23 @@ logging.basicConfig(
     handlers=[handler],
 )
 logger = logging.getLogger("users")
+PORTFOLIO_SERVICE_URL = os.getenv("PORTFOLIO_SERVICE_URL", "http://portfolio:8003")
+
+
+async def delete_portfolio_best_effort(email: str):
+    """DELETE idempotente su portfolio: retry sicuro. Se fallisce il portafoglio resta orfano."""
+    headers = {"X-Request-ID": request_id_var.get()}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for attempt in range(1, 4):
+            try:
+                r = await client.delete(f"{PORTFOLIO_SERVICE_URL}/portfolios/{email}", headers=headers)
+                if r.status_code in (204, 404):
+                    return
+                logger.warning("portfolio ha risposto %s (tentativo %d)", r.status_code, attempt)
+            except httpx.HTTPError as exc:
+                logger.warning("portfolio non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
+            await asyncio.sleep(0.3 * attempt)
+    logger.error("Portafoglio NON eliminato: resta orfano")
 
 
 # ── Avvio: attende il database e crea le tabelle ────────────────────
@@ -136,6 +155,7 @@ async def delete_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
     """
     result = await db.execute(delete(User).where(User.email == norm(email)))
     await db.commit()
+    await delete_portfolio_best_effort(norm(email))
     if result.rowcount == 0:
         raise HTTPException(status_code=404, detail="Utente non trovato")
     logger.info("Utente eliminato")

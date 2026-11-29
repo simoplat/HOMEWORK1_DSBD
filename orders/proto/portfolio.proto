@@ -1,0 +1,34 @@
+syntax = "proto3";
+package portfolio;
+
+service Portfolio {
+  // Idempotente: stesso order_id => stesso esito, il portafoglio cambia al massimo una volta.
+  rpc ApplyOrder(ApplyOrderRequest) returns (ApplyOrderReply);
+}
+
+enum Side { SIDE_UNSPECIFIED = 0; BUY = 1; SELL = 2; }
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  APPLIED = 1;
+  REJECTED_INSUFFICIENT_CASH = 2;
+  REJECTED_INSUFFICIENT_SHARES = 3;
+  PORTFOLIO_NOT_FOUND = 4;
+}
+
+message ApplyOrderRequest {
+  string order_id = 1;    // UUID, chiave di idempotenza
+  string user_email = 2;
+  string symbol = 3;
+  Side side = 4;
+  int64 quantity = 5;     // azioni intere
+  string price = 6;       // decimale come stringa (niente float per i soldi)
+}
+
+message ApplyOrderReply {
+  Status status = 1;
+  string cash = 2;               // cash dopo l'operazione
+  int64 position_quantity = 3;   // quantita' del simbolo dopo l'operazione
+  bool replayed = 4;             // true se e' la risposta a un duplicato
+  string message = 5;
+}
