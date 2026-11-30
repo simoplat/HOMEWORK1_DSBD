@@ -17,6 +17,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [MARKET-DATA] %(leve
 logger = logging.getLogger(__name__)
 
 USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
 
 
 # --- Funzioni di raccolta da Yahoo Finance ---
@@ -103,7 +104,7 @@ app = FastAPI(title="Market Data Service", lifespan=lifespan)
 
 def verify_user_exists(email: str):
     try:
-        resp = httpx.get(f"{USERS_SERVICE_URL}/users/{email.lower()}", timeout=3.0)
+        resp = httpx.get(f"{USERS_SERVICE_URL}/users/{email.lower()}", timeout=HTTP_TIMEOUT)
     except httpx.RequestError as e:
         logger.error(f"Servizio users non raggiungibile: {e}")
         raise HTTPException(

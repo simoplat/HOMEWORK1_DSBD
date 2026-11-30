@@ -8,7 +8,9 @@ services:
       - "8001:8001"
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD:?set it in .env}@db-users:5432/${POSTGRES_DB:?set it in .env}
-      PORTFOLIO_SERVICE_URL: http://portfolio:8003
+      PORTFOLIO_SERVICE_URL: ${PORTFOLIO_SERVICE_URL:?set it in .env}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
     networks:
       - services-net
       - users-net
@@ -24,7 +26,8 @@ services:
       - "8002:8002"
     environment:
       DATABASE_URL: postgresql+psycopg://${MARKET_DB_USER:?set it in .env}:${MARKET_DB_PASSWORD:?set it in .env}@db-market-data:5432/${MARKET_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: http://users:8001
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
     networks:
       - services-net
       - market-data-net
@@ -74,9 +77,11 @@ services:
       - "8003:8003"
     environment:
       DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:?set it in .env}:${PORTFOLIO_DB_PASSWORD:?set it in .env}@db-portfolio:5432/${PORTFOLIO_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: http://users:8001
-      INITIAL_CASH: "10000"
-      GRPC_PORT: "50051"
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      INITIAL_CASH: ${INITIAL_CASH:?set it in .env}
+      GRPC_PORT: ${GRPC_PORT:?set it in .env}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
     networks:
       - services-net
       - portfolio-net
@@ -92,9 +97,12 @@ services:
       - "8004:8004"
     environment:
       DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:?set it in .env}:${ORDERS_DB_PASSWORD:?set it in .env}@db-orders:5432/${ORDERS_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: http://users:8001
-      MARKET_DATA_SERVICE_URL: http://market-data:8002
-      PORTFOLIO_GRPC: portfolio:50051
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:?set it in .env}
+      PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:?set it in .env}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
+      GRPC_TIMEOUT: ${GRPC_TIMEOUT:?set it in .env}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
     networks:
       - services-net
       - orders-net

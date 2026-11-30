@@ -37,6 +37,8 @@ logger = logging.getLogger("portfolio")
 USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
 INITIAL_CASH = Decimal(os.getenv("INITIAL_CASH", "10000"))
 GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
 @asynccontextmanager
@@ -76,9 +78,9 @@ app.add_exception_handler(PoolTimeoutError, db_unavailable)
 def user_exists(email: str) -> bool:
     """GET idempotente: retry sicuro. Se users e' giu' non si crea nulla (503)."""
     headers = {"X-Request-ID": request_id_var.get()}
-    for attempt in range(1, 4):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            r = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=3.0, headers=headers)
+            r = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=HTTP_TIMEOUT, headers=headers)
             if r.status_code == 200:
                 return True
             if r.status_code == 404:

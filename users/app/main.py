@@ -52,13 +52,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("users")
 PORTFOLIO_SERVICE_URL = os.getenv("PORTFOLIO_SERVICE_URL", "http://portfolio:8003")
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
 async def delete_portfolio_best_effort(email: str):
     """DELETE idempotente su portfolio: retry sicuro. Se fallisce il portafoglio resta orfano."""
     headers = {"X-Request-ID": request_id_var.get()}
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        for attempt in range(1, 4):
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 r = await client.delete(f"{PORTFOLIO_SERVICE_URL}/portfolios/{email}", headers=headers)
                 if r.status_code in (204, 404):
