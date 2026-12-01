@@ -5,3 +5,6 @@ _pycache__/
 *.pyc
 
 .vscode/
+.generated/
+/portfolio/app/generated/
+/orders/app/generated/
