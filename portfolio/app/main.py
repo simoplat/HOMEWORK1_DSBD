@@ -4,7 +4,7 @@ Microservizio portfolio.
 REST (porta 8003)
   POST   /portfolios          Apre un portafoglio (capitale iniziale 10.000 USD) per un utente esistente
   GET    /portfolios/{email}  Cash e quantita' per simbolo
-  DELETE /portfolios/{email}  Elimina il portafoglio (idempotente: 204 sempre)
+  DELETE /portfolios/{email}  Elimina solo se saldo e posizioni sono a zero (409 altrimenti)
   GET    /health
 gRPC (porta 50051, solo rete interna)
   ApplyOrder                  Applica un ordine, idempotente sull'order_id
@@ -20,14 +20,14 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from .database import get_db, init_db
 from .grpc_server import start_grpc
-from .models import Portfolio
+from .models import AppliedOrder, Portfolio
 from .request_id import request_id_var, setup_logging
 from .schemas import PortfolioCreate, PortfolioOut
 
@@ -82,7 +82,16 @@ def user_exists(email: str) -> bool:
         try:
             r = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=HTTP_TIMEOUT, headers=headers)
             if r.status_code == 200:
-                return True
+                try:
+                    user = r.json()
+                except ValueError:
+                    logger.warning("users ha restituito JSON non valido (tentativo %d)", attempt)
+                    continue
+                if isinstance(user, dict) and user.get("status") == "ATTIVO":
+                    return True
+                if isinstance(user, dict) and user.get("status") == "IN CHIUSURA":
+                    return False
+                logger.warning("users ha restituito uno stato utente non valido (tentativo %d)", attempt)
             if r.status_code == 404:
                 return False
             logger.warning("users ha risposto %s (tentativo %d)", r.status_code, attempt)
@@ -124,10 +133,21 @@ def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
 
 @app.delete("/portfolios/{email}", status_code=204)
 def delete_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    """Chiamato da users quando l'utente viene cancellato. Idempotente."""
-    pf = db.get(Portfolio, email.strip().lower())
+    """Elimina il portafoglio solo quando saldo e posizioni sono a zero."""
+    normalized_email = email.strip().lower()
+    pf = db.execute(
+        select(Portfolio)
+        .where(Portfolio.user_email == normalized_email)
+        .with_for_update()
+    ).scalar_one_or_none()
     if pf is not None:
+        if pf.cash != Decimal("0") or any(position.quantity != 0 for position in pf.positions):
+            raise HTTPException(
+                status_code=409,
+                detail="Portafoglio non vuoto: saldo e quantità delle azioni devono essere zero",
+            )
         db.delete(pf)
-        db.commit()
-        logger.info("Portafoglio eliminato")
+    db.execute(delete(AppliedOrder).where(AppliedOrder.user_email == normalized_email))
+    db.commit()
+    logger.info("Portafoglio e ordini applicati eliminati")
     return Response(status_code=204)

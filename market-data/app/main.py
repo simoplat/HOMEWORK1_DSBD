@@ -4,7 +4,8 @@ from contextlib import asynccontextmanager
 import httpx
 import yfinance as yf
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Depends, HTTPException, Query, status
+from fastapi import FastAPI, Depends, HTTPException, Query, Response, status
+from pydantic import EmailStr
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -115,6 +116,14 @@ def verify_user_exists(email: str):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Utente non trovato")
     if resp.status_code != 200:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Errore nella verifica utente")
+    try:
+        user = resp.json()
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Risposta non valida dal servizio users")
+    if not isinstance(user, dict) or user.get("status") not in ("ATTIVO", "IN CHIUSURA"):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Stato utente non valido")
+    if user["status"] != "ATTIVO":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Utente non trovato")
 
 
 # --- Endpoint Watchlist ---
@@ -167,6 +176,15 @@ def remove_from_watchlist(email: str, symbol: str, db: Session = Depends(get_db)
     db.commit()
     if deleted == 0:
         raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
+
+
+@app.delete("/watchlist/{email}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_user_watchlist(email: EmailStr, db: Session = Depends(get_db)):
+    db.query(WatchlistItem).filter_by(
+        user_email=email.strip().lower()
+    ).delete(synchronize_session=False)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --- Endpoint Prezzi (usati da Client e da Orders) ---

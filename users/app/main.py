@@ -2,13 +2,15 @@
 Microservizio users.
 
 POST   /users                 Registra un utente (409 se l'email esiste già)
-GET    /users/{email}         Dati di un utente (200, 404 se non esiste);
+GET    /users/{email}         Dati e stato dell'utente (200, 404 se non esiste);
                               usato anche dagli altri servizi per verificare l'esistenza
-DELETE /users/{email}         Elimina l'utente (204, 404 se non esiste)
-GET    /health                Controlla servizio e database
+DELETE /users/{email}         Elimina l'utente (204, 404, 409 portafoglio non vuoto, 503 servizio non disponibile)
 
 Email non valida (nel body o nel path): 422 su tutti gli endpoint.
 Database non raggiungibile: 503 su tutti gli endpoint.
+La chiusura rimuove watchlist e ordini. Se il portafoglio non è vuoto, l'utente
+resta IN CHIUSURA e la richiesta restituisce 409; ripetere DELETE dopo averlo svuotato.
+Se un servizio collegato non è disponibile, risponde 503 e la chiusura è ripetibile.
 """
 
 import asyncio
@@ -22,13 +24,13 @@ from contextvars import ContextVar
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import Base, engine, get_db
-from .models import User
+from .models import User, UserStatus
 from .schemas import UserCreate, UserResponse
 
 # ── Log con request id ──────────────────────────────────────────────
@@ -52,24 +54,61 @@ logging.basicConfig(
 )
 logger = logging.getLogger("users")
 PORTFOLIO_SERVICE_URL = os.getenv("PORTFOLIO_SERVICE_URL", "http://portfolio:8003")
+MARKET_DATA_SERVICE_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
+ORDERS_SERVICE_URL = os.getenv("ORDERS_SERVICE_URL", "http://orders:8004")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
-async def delete_portfolio_best_effort(email: str):
-    """DELETE idempotente su portfolio: retry sicuro. Se fallisce il portafoglio resta orfano."""
+async def delete_user_data(service_url: str, path: str, service_name: str) -> bool:
+    """DELETE idempotente dei dati utente nei servizi collegati."""
+    headers = {"X-Request-ID": request_id_var.get()}
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                r = await client.delete(f"{service_url}{path}", headers=headers)
+                if r.status_code in (204, 404):
+                    return True
+                logger.warning(
+                    "%s ha risposto %s (tentativo %d)",
+                    service_name,
+                    r.status_code,
+                    attempt,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "%s non raggiungibile (tentativo %d): %s",
+                    service_name,
+                    attempt,
+                    type(exc).__name__,
+                )
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(0.3 * attempt)
+    logger.error("Dati utente non eliminati nel servizio %s", service_name)
+    return False
+
+
+async def delete_portfolio(email: str) -> bool:
+    """DELETE idempotente; segnala se è riuscito o il portafoglio non è vuoto."""
     headers = {"X-Request-ID": request_id_var.get()}
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 r = await client.delete(f"{PORTFOLIO_SERVICE_URL}/portfolios/{email}", headers=headers)
                 if r.status_code in (204, 404):
-                    return
+                    return True
+                if r.status_code == 409:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Portafoglio non vuoto: saldo e quantità delle azioni devono essere zero",
+                    )
                 logger.warning("portfolio ha risposto %s (tentativo %d)", r.status_code, attempt)
             except httpx.HTTPError as exc:
                 logger.warning("portfolio non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
-            await asyncio.sleep(0.3 * attempt)
-    logger.error("Portafoglio NON eliminato: resta orfano")
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(0.3 * attempt)
+    logger.error("Portafoglio NON eliminato: utente resta IN CHIUSURA")
+    return False
 
 
 # ── Avvio: attende il database e crea le tabelle ────────────────────
@@ -79,6 +118,30 @@ async def lifespan(_app: FastAPI):
         try:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
+                await conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "status VARCHAR(16) NOT NULL DEFAULT 'ATTIVO'"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        """
+                        DO $$
+                        BEGIN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint
+                                WHERE conname = 'ck_users_status'
+                                  AND conrelid = 'users'::regclass
+                            ) THEN
+                                ALTER TABLE users
+                                ADD CONSTRAINT ck_users_status
+                                CHECK (status IN ('ATTIVO', 'IN CHIUSURA'));
+                            END IF;
+                        END $$;
+                        """
+                    )
+                )
             break
         except Exception as exc:
             logger.warning("Database non pronto (tentativo %d/30): %s", attempt, exc)
@@ -140,7 +203,7 @@ async def create_user(body: UserCreate, db: AsyncSession = Depends(get_db)):
 
 @app.get("/users/{email}", response_model=UserResponse)
 async def get_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
-    """Una GET: sicura da ritentare."""
+    """Restituisce i dati e lo stato dell'utente, anche se in chiusura."""
     result = await db.execute(select(User).where(User.email == norm(email)))
     user = result.scalar_one_or_none()
     if user is None:
@@ -151,21 +214,61 @@ async def get_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
 @app.delete("/users/{email}", status_code=204)
 async def delete_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
     """
-    204 se l'utente è stato eliminato, 404 se non esisteva.
-    Un solo DELETE atomico: con due richieste concorrenti una sola ottiene 204.
-    Lo stato finale è idempotente; la risposta a un retry è 404.
+    Segna l'utente IN CHIUSURA, rimuove watchlist e ordini e poi elimina il
+    portafoglio solo se vuoto. In caso di errore, una richiesta successiva riprende.
     """
-    result = await db.execute(delete(User).where(User.email == norm(email)))
+    normalized_email = norm(email)
+    result = await db.execute(
+        update(User)
+        .where(
+            User.email == normalized_email,
+            User.status == UserStatus.ATTIVO,
+        )
+        .values(status=UserStatus.IN_CHIUSURA)
+    )
     await db.commit()
-    await delete_portfolio_best_effort(norm(email))
+
     if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Utente non trovato")
-    logger.info("Utente eliminato")
+        status = await db.scalar(
+            select(User.status).where(User.email == normalized_email)
+        )
+        if status is None:
+            raise HTTPException(status_code=404, detail="Utente non trovato")
+        if status != UserStatus.IN_CHIUSURA:
+            raise HTTPException(status_code=409, detail="Stato utente non valido")
+
+    if not await delete_user_data(
+        MARKET_DATA_SERVICE_URL,
+        f"/watchlist/{normalized_email}",
+        "market-data",
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Chiusura in corso: watchlist non eliminata, riprovare",
+        )
+
+    if not await delete_user_data(
+        ORDERS_SERVICE_URL,
+        f"/orders/users/{normalized_email}",
+        "orders",
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Chiusura in corso: ordini non eliminati, riprovare",
+        )
+
+    if not await delete_portfolio(normalized_email):
+        raise HTTPException(
+            status_code=503,
+            detail="Chiusura in corso: servizio portfolio non disponibile, riprovare",
+        )
+
+    await db.execute(
+        delete(User).where(
+            User.email == normalized_email,
+            User.status == UserStatus.IN_CHIUSURA,
+        )
+    )
+    await db.commit()
+    logger.info("Utente eliminato definitivamente")
     return Response(status_code=204)
-
-
-@app.get("/health")
-async def health(db: AsyncSession = Depends(get_db)):
-    """Readiness: se il DB non risponde, l'handler globale restituisce 503."""
-    await db.execute(text("SELECT 1"))
-    return {"status": "ok"}

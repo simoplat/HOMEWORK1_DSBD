@@ -21,7 +21,8 @@ import grpc
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, text, update
+from pydantic import EmailStr
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -187,6 +188,15 @@ def create_order(body: OrderCreate, response: Response, db: Session = Depends(ge
             raise HTTPException(503, "Servizio users temporaneamente non disponibile")
         if r.status_code != 200:
             raise HTTPException(404, "Utente non trovato")
+        try:
+            user = r.json()
+        except ValueError:
+            raise HTTPException(503, "Risposta non valida dal servizio users")
+        if not isinstance(user, dict) or user.get("status") not in ("ATTIVO", "IN CHIUSURA"):
+            logger.error("Risposta utente senza uno stato valido")
+            raise HTTPException(503, "Risposta non valida dal servizio users")
+        if user["status"] != "ATTIVO":
+            raise HTTPException(404, "Utente non trovato")
         order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
         db.add(order)
         try:
@@ -208,6 +218,14 @@ def create_order(body: OrderCreate, response: Response, db: Session = Depends(ge
     if order.status == "PENDING":
         response.status_code = 202  # esito non noto: riprovare con la stessa Idempotency-Key
     return order
+
+
+@app.delete("/orders/users/{email}", status_code=204)
+def delete_user_orders(email: EmailStr, db: Session = Depends(get_db)):
+    db.execute(delete(Order).where(Order.user_email == email.strip().lower()))
+    db.commit()
+    logger.info("Ordini eliminati per l'utente")
+    return Response(status_code=204)
 
 
 @app.get("/orders/{order_id}", response_model=OrderOut)

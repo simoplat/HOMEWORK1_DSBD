@@ -7,8 +7,10 @@ services:
     ports:
       - "8001:8001"
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set it in .env}:${POSTGRES_PASSWORD:?set it in .env}@db-users:5432/${POSTGRES_DB:?set it in .env}
+      DATABASE_URL: postgresql+psycopg://${USERS_DB_USER:?set it in .env}:${USERS_DB_PASSWORD:?set it in .env}@db-users:5432/${USERS_DB_NAME:?set it in .env}
       PORTFOLIO_SERVICE_URL: ${PORTFOLIO_SERVICE_URL:?set it in .env}
+      MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
+      ORDERS_SERVICE_URL: ${ORDERS_SERVICE_URL:-http://orders:8004}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
     networks:
@@ -39,9 +41,9 @@ services:
   db-users:
     image: postgres:17
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:?set it in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
-      POSTGRES_DB: ${POSTGRES_DB:?set it in .env}
+      POSTGRES_USER: ${USERS_DB_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${USERS_DB_PASSWORD:?set it in .env}
+      POSTGRES_DB: ${USERS_DB_NAME:?set it in .env}
     volumes:
       - users-data:/var/lib/postgresql/data
     networks:

@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, EmailStr, field_validator
 
+from .models import UserStatus
+
 
 class UserCreate(BaseModel):
     email: EmailStr
@@ -15,6 +17,7 @@ class UserCreate(BaseModel):
 class UserResponse(BaseModel):
     email: str
     created_at: datetime
+    status: UserStatus
 
     model_config = {"from_attributes": True}
 
