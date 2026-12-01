@@ -38,6 +38,7 @@ setup_logging()
 logger = logging.getLogger("orders")
 
 USERS_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
+INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 MARKET_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
 PORTFOLIO_GRPC = os.getenv("PORTFOLIO_GRPC", "portfolio:50051")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
@@ -100,6 +101,57 @@ def http_get(url: str):
             time.sleep(delay)
             delay *= 2
     return None
+
+
+def reserve_user_operation(email: str, side: str) -> str:
+    operation_id = str(uuid.uuid4())
+    operation_type = "ORDER_SELL" if side == "SELL" else "ORDER_BUY"
+    if not INTERNAL_OPERATIONS_TOKEN:
+        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato")
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    try:
+        r = httpx.post(
+            f"{USERS_URL}/users/{email}/operations/{operation_id}",
+            json={"operation_type": operation_type},
+            timeout=HTTP_TIMEOUT,
+            headers={
+                "X-Request-ID": request_id_var.get(),
+                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
+            },
+        )
+    except httpx.RequestError as exc:
+        logger.error("Prenotazione ordine non riuscita (operation_id=%s): %s",
+                     operation_id, type(exc).__name__)
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    if r.status_code not in (200, 201):
+        if r.status_code in (404, 409):
+            raise HTTPException(r.status_code, "Operazione non consentita per l'utente")
+        logger.error("Prenotazione ordine operation_id=%s ha risposto %s",
+                     operation_id, r.status_code)
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    return operation_id
+
+
+def release_user_operation(email: str, operation_id: str):
+    if not INTERNAL_OPERATIONS_TOKEN:
+        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato (operation_id=%s)", operation_id)
+        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
+    try:
+        r = httpx.delete(
+            f"{USERS_URL}/users/{email}/operations/{operation_id}",
+            timeout=HTTP_TIMEOUT,
+            headers={
+                "X-Request-ID": request_id_var.get(),
+                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
+            },
+        )
+    except httpx.RequestError as exc:
+        logger.error("Rilascio prenotazione ordine non riuscito (operation_id=%s): %s",
+                     operation_id, type(exc).__name__)
+        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
+    if r.status_code not in (204, 404):
+        logger.error("Rilascio prenotazione %s ha risposto %s", operation_id, r.status_code)
+        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
 
 
 def apply_on_portfolio(order: Order):
@@ -181,43 +233,43 @@ def create_order(body: OrderCreate, response: Response, db: Session = Depends(ge
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
 
     order = db.get(Order, key)
-    created = False
-    if order is None:
-        r = http_get(f"{USERS_URL}/users/{email}")
-        if r is None:
-            raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-        if r.status_code != 200:
-            raise HTTPException(404, "Utente non trovato")
-        try:
-            user = r.json()
-        except ValueError:
-            raise HTTPException(503, "Risposta non valida dal servizio users")
-        if not isinstance(user, dict) or user.get("status") not in ("ATTIVO", "IN CHIUSURA"):
-            logger.error("Risposta utente senza uno stato valido")
-            raise HTTPException(503, "Risposta non valida dal servizio users")
-        if user["status"] != "ATTIVO":
-            raise HTTPException(404, "Utente non trovato")
-        order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
-        db.add(order)
-        try:
-            db.commit()  # la PK decide tra due richieste concorrenti con la stessa chiave
-            created = True
-        except IntegrityError:
-            db.rollback()
-            order = db.get(Order, key)
-
-    if not created:
+    if order is not None:
         if (order.user_email, order.symbol, order.side, order.quantity) != (
                 email, symbol, body.side, body.quantity):
             raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
-        response.status_code = 200
         if order.status != "PENDING":
+            response.status_code = 200
             return order  # replay: stesso esito, nessuna nuova applicazione
 
-    order = process(order, db)
-    if order.status == "PENDING":
-        response.status_code = 202  # esito non noto: riprovare con la stessa Idempotency-Key
-    return order
+    operation_id = reserve_user_operation(email, body.side)
+    try:
+        created = False
+        if order is None:
+            order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
+            db.add(order)
+            try:
+                db.commit()  # la PK decide tra due richieste concorrenti con la stessa chiave
+                created = True
+            except IntegrityError:
+                db.rollback()
+                order = db.get(Order, key)
+
+        if not created:
+            if order is None:
+                raise HTTPException(503, "Ordine concorrente non disponibile; riprovare")
+            if (order.user_email, order.symbol, order.side, order.quantity) != (
+                    email, symbol, body.side, body.quantity):
+                raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
+            response.status_code = 200
+            if order.status != "PENDING":
+                return order
+
+        order = process(order, db)
+        if order.status == "PENDING":
+            response.status_code = 202  # esito non noto: riprovare con la stessa Idempotency-Key
+        return order
+    finally:
+        release_user_operation(email, operation_id)
 
 
 @app.delete("/orders/users/{email}", status_code=204)

@@ -19,3 +19,7 @@ class PortfolioOut(BaseModel):
     initial_cash: Decimal
     cash: Decimal
     positions: list[PositionOut]
+
+
+class CashWithdrawalOut(BaseModel):
+    withdrawn: Decimal

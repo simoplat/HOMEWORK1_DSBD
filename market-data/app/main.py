@@ -1,5 +1,6 @@
 import os
 import logging
+import uuid
 from contextlib import asynccontextmanager
 import httpx
 import yfinance as yf
@@ -18,6 +19,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [MARKET-DATA] %(leve
 logger = logging.getLogger(__name__)
 
 USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
+INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
 
 
@@ -120,10 +122,62 @@ def verify_user_exists(email: str):
         user = resp.json()
     except ValueError:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Risposta non valida dal servizio users")
-    if not isinstance(user, dict) or user.get("status") not in ("ATTIVO", "IN CHIUSURA"):
+    if not isinstance(user, dict) or user.get("status") not in (
+        "ATTIVO", "IN CHIUSURA", "FINALIZZAZIONE"
+    ):
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Stato utente non valido")
     if user["status"] != "ATTIVO":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Utente non trovato")
+
+
+def reserve_user_operation(email: str, operation_type: str) -> str:
+    operation_id = str(uuid.uuid4())
+    if not INTERNAL_OPERATIONS_TOKEN:
+        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato")
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    try:
+        resp = httpx.post(
+            f"{USERS_SERVICE_URL}/users/{email}/operations/{operation_id}",
+            json={"operation_type": operation_type},
+            timeout=HTTP_TIMEOUT,
+            headers={
+                "X-Request-ID": operation_id,
+                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
+            },
+        )
+    except httpx.RequestError as exc:
+        logger.error("Prenotazione operazione users non riuscita (operation_id=%s): %s",
+                     operation_id, type(exc).__name__)
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    if resp.status_code not in (200, 201):
+        if resp.status_code in (404, 409):
+            raise HTTPException(resp.status_code, "Operazione non consentita per l'utente")
+        logger.error("Prenotazione users operation_id=%s ha risposto %s",
+                     operation_id, resp.status_code)
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    return operation_id
+
+
+def release_user_operation(email: str, operation_id: str):
+    if not INTERNAL_OPERATIONS_TOKEN:
+        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato (operation_id=%s)", operation_id)
+        raise HTTPException(503, "Prenotazione operazione non rilasciata; riprovare la chiusura")
+    try:
+        resp = httpx.delete(
+            f"{USERS_SERVICE_URL}/users/{email}/operations/{operation_id}",
+            timeout=HTTP_TIMEOUT,
+            headers={
+                "X-Request-ID": operation_id,
+                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
+            },
+        )
+    except httpx.RequestError as exc:
+        logger.error("Rilascio prenotazione users non riuscito (operation_id=%s): %s",
+                     operation_id, type(exc).__name__)
+        raise HTTPException(503, "Prenotazione operazione non rilasciata; riprovare la chiusura")
+    if resp.status_code not in (204, 404):
+        logger.error("Rilascio prenotazione users ha risposto %s", resp.status_code)
+        raise HTTPException(503, "Prenotazione operazione non rilasciata; riprovare la chiusura")
 
 
 # --- Endpoint Watchlist ---
@@ -133,28 +187,29 @@ def add_to_watchlist(item: WatchlistRequest, db: Session = Depends(get_db)):
     email = item.user_email.lower().strip()
     sym = item.symbol.upper().strip()
 
-    # 1. Verifica che l'utente esista su users
-    verify_user_exists(email)
+    operation_id = reserve_user_operation(email, "WATCHLIST_ADD")
+    try:
+        stmt = pg_insert(WatchlistItem).values(user_email=email, symbol=sym).on_conflict_do_nothing()
+        db.execute(stmt)
+        db.commit()
 
-    # 2. Inserisce nella watchlist (idempotente se già presente)
-    stmt = pg_insert(WatchlistItem).values(user_email=email, symbol=sym).on_conflict_do_nothing()
-    db.execute(stmt)
-    db.commit()
+        existing_count = db.execute(
+            select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
+        ).scalar()
 
-    # 3. Se non abbiamo ancora storico per questo simbolo, scarica gli ultimi 30 giorni
-    existing_count = db.execute(
-        select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
-    ).scalar()
+        if existing_count == 0:
+            rows = fetch_and_store_prices(sym, period="1mo")
+            if rows == 0:
+                db.query(WatchlistItem).filter_by(user_email=email, symbol=sym).delete()
+                db.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Simbolo '{sym}' non valido o nessun dato disponibile",
+                )
 
-    if existing_count == 0:
-        rows = fetch_and_store_prices(sym, period="1mo")
-        if rows == 0:
-            # Rimuove dalla watchlist se il simbolo non esiste su Yahoo Finance
-            db.query(WatchlistItem).filter_by(user_email=email, symbol=sym).delete()
-            db.commit()
-            raise HTTPException(status_code=400, detail=f"Simbolo '{sym}' non valido o nessun dato disponibile")
-
-    return {"user_email": email, "symbol": sym, "status": "added"}
+        return {"user_email": email, "symbol": sym, "status": "added"}
+    finally:
+        release_user_operation(email, operation_id)
 
 
 @app.get("/watchlist/{email}")

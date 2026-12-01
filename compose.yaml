@@ -11,6 +11,7 @@ services:
       PORTFOLIO_SERVICE_URL: ${PORTFOLIO_SERVICE_URL:?set it in .env}
       MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
       ORDERS_SERVICE_URL: ${ORDERS_SERVICE_URL:-http://orders:8004}
+      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
     networks:
@@ -29,6 +30,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${MARKET_DB_USER:?set it in .env}:${MARKET_DB_PASSWORD:?set it in .env}@db-market-data:5432/${MARKET_DB_NAME:?set it in .env}
       USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
     networks:
       - services-net
@@ -80,6 +82,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:?set it in .env}:${PORTFOLIO_DB_PASSWORD:?set it in .env}@db-portfolio:5432/${PORTFOLIO_DB_NAME:?set it in .env}
       USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
       INITIAL_CASH: ${INITIAL_CASH:?set it in .env}
       GRPC_PORT: ${GRPC_PORT:?set it in .env}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
@@ -100,6 +103,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:?set it in .env}:${ORDERS_DB_PASSWORD:?set it in .env}@db-orders:5432/${ORDERS_DB_NAME:?set it in .env}
       USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
+      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
       MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:?set it in .env}
       PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:?set it in .env}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}

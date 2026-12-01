@@ -4,12 +4,18 @@ Microservizio users.
 POST   /users                 Registra un utente (409 se l'email esiste già)
 GET    /users/{email}         Dati e stato dell'utente (200, 404 se non esiste);
                               usato anche dagli altri servizi per verificare l'esistenza
-DELETE /users/{email}         Elimina l'utente (204, 404, 409 portafoglio non vuoto, 503 servizio non disponibile)
+DELETE /users/{email}         Elimina l'utente (204, 404, 409 operazioni in corso/portafoglio non vuoto)
+POST   /users/{email}/operations/{operation_id} Prenota una scrittura nei servizi collegati
+DELETE /users/{email}/operations/{operation_id} Rilascia una prenotazione
 
 Email non valida (nel body o nel path): 422 su tutti gli endpoint.
 Database non raggiungibile: 503 su tutti gli endpoint.
-La chiusura rimuove watchlist e ordini. Se il portafoglio non è vuoto, l'utente
-resta IN CHIUSURA e la richiesta restituisce 409; ripetere DELETE dopo averlo svuotato.
+Una chiusura blocca le nuove scritture e rifiuta con 409 se ci sono prenotazioni
+attive; dopo il loro rilascio, ripetere DELETE per pulire i servizi collegati.
+Se il portafoglio non è vuoto, l'utente torna IN CHIUSURA:
+sono consentiti ordini SELL e prelievi, quindi si può ripetere DELETE.
+Le prenotazioni non scadono: recuperare manualmente quelle orfane solo dopo aver
+verificato che il servizio proprietario non stia più eseguendo l'operazione.
 Se un servizio collegato non è disponibile, risponde 503 e la chiusura è ripetibile.
 """
 
@@ -17,21 +23,23 @@ import asyncio
 import logging
 import uuid
 import os
+import secrets
 import httpx
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import Base, engine, get_db
-from .models import User, UserStatus
-from .schemas import UserCreate, UserResponse
+from .models import User, UserOperation, UserStatus
+from .schemas import OperationReservationRequest, UserCreate, UserResponse
 
 # ── Log con request id ──────────────────────────────────────────────
 # Il middleware imposta il rid; il filtro lo aggiunge a OGNI riga di log
@@ -56,6 +64,7 @@ logger = logging.getLogger("users")
 PORTFOLIO_SERVICE_URL = os.getenv("PORTFOLIO_SERVICE_URL", "http://portfolio:8003")
 MARKET_DATA_SERVICE_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
 ORDERS_SERVICE_URL = os.getenv("ORDERS_SERVICE_URL", "http://orders:8004")
+INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
@@ -128,15 +137,24 @@ async def lifespan(_app: FastAPI):
                     text(
                         """
                         DO $$
+                        DECLARE
+                            constraint_definition TEXT;
                         BEGIN
-                            IF NOT EXISTS (
-                                SELECT 1 FROM pg_constraint
-                                WHERE conname = 'ck_users_status'
-                                  AND conrelid = 'users'::regclass
-                            ) THEN
+                            PERFORM pg_advisory_xact_lock(16418, 901);
+                            SELECT pg_get_constraintdef(oid)
+                            INTO constraint_definition
+                            FROM pg_constraint
+                            WHERE conname = 'ck_users_status'
+                              AND conrelid = 'users'::regclass;
+                            IF constraint_definition IS NULL THEN
                                 ALTER TABLE users
                                 ADD CONSTRAINT ck_users_status
-                                CHECK (status IN ('ATTIVO', 'IN CHIUSURA'));
+                                CHECK (status IN ('ATTIVO', 'IN CHIUSURA', 'FINALIZZAZIONE'));
+                            ELSIF POSITION('FINALIZZAZIONE' IN constraint_definition) = 0 THEN
+                                ALTER TABLE users DROP CONSTRAINT ck_users_status;
+                                ALTER TABLE users
+                                ADD CONSTRAINT ck_users_status
+                                CHECK (status IN ('ATTIVO', 'IN CHIUSURA', 'FINALIZZAZIONE'));
                             END IF;
                         END $$;
                         """
@@ -185,6 +203,16 @@ def norm(email: str) -> str:
     return email.strip().lower()
 
 
+def verify_internal_operations_token(
+    token: str | None = Header(default=None, alias="X-Internal-Operations-Token"),
+):
+    if not INTERNAL_OPERATIONS_TOKEN:
+        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato")
+        raise HTTPException(status_code=503, detail="Servizio interno non configurato")
+    if token is None or not secrets.compare_digest(token, INTERNAL_OPERATIONS_TOKEN):
+        raise HTTPException(status_code=403, detail="Operazione interna non autorizzata")
+
+
 # ── Endpoint ────────────────────────────────────────────────────────
 @app.post("/users", response_model=UserResponse, status_code=201)
 async def create_user(body: UserCreate, db: AsyncSession = Depends(get_db)):
@@ -211,31 +239,104 @@ async def get_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
     return user
 
 
+@app.post("/users/{email}/operations/{operation_id}", status_code=201)
+async def reserve_user_operation(
+    email: EmailStr,
+    operation_id: UUID,
+    body: OperationReservationRequest,
+    response: Response,
+    _authorized: None = Depends(verify_internal_operations_token),
+    db: AsyncSession = Depends(get_db),
+):
+    normalized_email = norm(email)
+    user = await db.scalar(
+        select(User).where(User.email == normalized_email).with_for_update()
+    )
+    if user is None:
+        raise HTTPException(status_code=404, detail="Utente non trovato")
+
+    operation_id = str(operation_id)
+    existing = await db.get(UserOperation, operation_id)
+    if existing is not None:
+        if existing.user_email != normalized_email or existing.operation_type != body.operation_type:
+            raise HTTPException(status_code=409, detail="ID operazione già usato")
+        response.status_code = 200
+        return {"operation_id": operation_id, "status": "RESERVED"}
+
+    allowed_while_closing = body.operation_type in ("ORDER_SELL", "CASH_WITHDRAW")
+    if user.status != UserStatus.ATTIVO and not (
+        user.status == UserStatus.IN_CHIUSURA and allowed_while_closing
+    ):
+        raise HTTPException(status_code=409, detail="Utente non accetta nuove operazioni")
+
+    db.add(
+        UserOperation(
+            operation_id=operation_id,
+            user_email=normalized_email,
+            operation_type=body.operation_type,
+        )
+    )
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="ID operazione già usato")
+    return {"operation_id": operation_id, "status": "RESERVED"}
+
+
+@app.delete("/users/{email}/operations/{operation_id}", status_code=204)
+async def release_user_operation(
+    email: EmailStr,
+    operation_id: UUID,
+    _authorized: None = Depends(verify_internal_operations_token),
+    db: AsyncSession = Depends(get_db),
+):
+    await db.execute(
+        delete(UserOperation).where(
+            UserOperation.operation_id == str(operation_id),
+            UserOperation.user_email == norm(email),
+        )
+    )
+    await db.commit()
+    return Response(status_code=204)
+
+
 @app.delete("/users/{email}", status_code=204)
 async def delete_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
     """
-    Segna l'utente IN CHIUSURA, rimuove watchlist e ordini e poi elimina il
-    portafoglio solo se vuoto. In caso di errore, una richiesta successiva riprende.
+    Blocca le scritture e rifiuta con 409 finché esistono prenotazioni attive.
+    Se il portafoglio non è vuoto, riapre la fase di chiusura per consentire vendite.
     """
     normalized_email = norm(email)
-    result = await db.execute(
-        update(User)
-        .where(
-            User.email == normalized_email,
-            User.status == UserStatus.ATTIVO,
-        )
-        .values(status=UserStatus.IN_CHIUSURA)
+    user = await db.scalar(
+        select(User).where(User.email == normalized_email).with_for_update()
     )
+    if user is None:
+        raise HTTPException(status_code=404, detail="Utente non trovato")
+    if user.status in (UserStatus.ATTIVO, UserStatus.IN_CHIUSURA):
+        user.status = UserStatus.IN_CHIUSURA
+        operations = (
+            await db.execute(
+                select(UserOperation).where(UserOperation.user_email == normalized_email)
+            )
+        ).scalars().all()
+        if operations:
+            pending = [
+                {"id": op.operation_id, "type": op.operation_type}
+                for op in operations
+            ]
+            await db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Operazioni in corso; riprovare la chiusura dopo il loro rilascio",
+                    "operations": pending,
+                },
+            )
+        user.status = UserStatus.FINALIZZAZIONE
+    elif user.status != UserStatus.FINALIZZAZIONE:
+        raise HTTPException(status_code=409, detail="Stato utente non valido")
     await db.commit()
-
-    if result.rowcount == 0:
-        status = await db.scalar(
-            select(User.status).where(User.email == normalized_email)
-        )
-        if status is None:
-            raise HTTPException(status_code=404, detail="Utente non trovato")
-        if status != UserStatus.IN_CHIUSURA:
-            raise HTTPException(status_code=409, detail="Stato utente non valido")
 
     if not await delete_user_data(
         MARKET_DATA_SERVICE_URL,
@@ -257,7 +358,24 @@ async def delete_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
             detail="Chiusura in corso: ordini non eliminati, riprovare",
         )
 
-    if not await delete_portfolio(normalized_email):
+    try:
+        portfolio_deleted = await delete_portfolio(normalized_email)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            await db.execute(
+                text(
+                    "UPDATE users SET status = :status "
+                    "WHERE email = :email AND status = :finalizing"
+                ),
+                {
+                    "status": UserStatus.IN_CHIUSURA.value,
+                    "email": normalized_email,
+                    "finalizing": UserStatus.FINALIZZAZIONE.value,
+                },
+            )
+            await db.commit()
+        raise
+    if not portfolio_deleted:
         raise HTTPException(
             status_code=503,
             detail="Chiusura in corso: servizio portfolio non disponibile, riprovare",
@@ -266,7 +384,7 @@ async def delete_user(email: EmailStr, db: AsyncSession = Depends(get_db)):
     await db.execute(
         delete(User).where(
             User.email == normalized_email,
-            User.status == UserStatus.IN_CHIUSURA,
+            User.status == UserStatus.FINALIZZAZIONE,
         )
     )
     await db.commit()
