@@ -2,12 +2,13 @@
 Microservizio portfolio (REST 8003, gRPC 50051).
 
 REST:
-  POST   /portfolios          Apre un portafoglio (10.000 USD) per un utente esistente
-  GET    /portfolios/{email}  Cash e quantita' per simbolo
-  DELETE /portfolios/{email}  Elimina portafoglio, posizioni e storico applicazioni (idempotente)
+  POST   /portfolios                  Apre un portafoglio (10.000 USD) per un utente esistente
+  GET    /portfolios/{email}          Cash e quantita' per simbolo
+  POST   /portfolios/{email}/withdraw Preleva tutto il cash se non ci sono azioni in portafoglio
+  DELETE /portfolios/{email}          Elimina solo se saldo e posizioni sono a zero (409 altrimenti)
   GET    /health
 gRPC:
-  ApplyOrder                  Applica un ordine, idempotente su order_id
+  ApplyOrder                          Applica un ordine, idempotente su order_id
 """
 import asyncio
 import logging
@@ -21,7 +22,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -30,7 +31,7 @@ from .database import get_db, init_db
 from .grpc_server import start_grpc
 from .models import AppliedOrder, Portfolio
 from .request_id import request_id_var, setup_logging
-from .schemas import PortfolioCreate, PortfolioOut
+from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
 
 setup_logging()
 logger = logging.getLogger("portfolio")
@@ -129,12 +130,38 @@ def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
     return pf
 
 
+@app.post("/portfolios/{email}/withdraw", response_model=CashWithdrawalOut)
+def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
+    """Simula il ritiro di tutto il cash: consentito solo senza azioni in portafoglio."""
+    normalized_email = email.strip().lower()
+    pf = db.execute(
+        select(Portfolio).where(Portfolio.user_email == normalized_email).with_for_update()
+    ).scalar_one_or_none()
+    if pf is None:
+        raise HTTPException(404, "Portafoglio non trovato")
+    if any(position.quantity != 0 for position in pf.positions):
+        raise HTTPException(409, "Vendere tutte le azioni prima di ritirare il cash")
+
+    withdrawn = pf.cash
+    pf.cash = Decimal("0")
+    db.commit()
+    logger.info("Ritirati %s USD dal portafoglio di %s", withdrawn, normalized_email)
+    return CashWithdrawalOut(withdrawn=withdrawn)
+
+
 @app.delete("/portfolios/{email}", status_code=204)
 def delete_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    """Elimina in modo idempotente portafoglio, posizioni e ordini applicati dell'utente."""
+    """Elimina il portafoglio solo se saldo e posizioni sono a zero (409 altrimenti)."""
     normalized_email = email.strip().lower()
-    pf = db.get(Portfolio, normalized_email)
+    pf = db.execute(
+        select(Portfolio).where(Portfolio.user_email == normalized_email).with_for_update()
+    ).scalar_one_or_none()
     if pf is not None:
+        if pf.cash != Decimal("0") or any(position.quantity != 0 for position in pf.positions):
+            raise HTTPException(
+                status_code=409,
+                detail="Portafoglio non vuoto: saldo e quantita' delle azioni devono essere zero",
+            )
         db.delete(pf)
     db.execute(delete(AppliedOrder).where(AppliedOrder.user_email == normalized_email))
     db.commit()

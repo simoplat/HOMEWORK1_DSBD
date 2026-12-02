@@ -38,6 +38,7 @@ from .schemas import OrderCreate, OrderOut
 setup_logging()
 logger = logging.getLogger("orders")
 
+USERS_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
 MARKET_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
 PORTFOLIO_GRPC = os.getenv("PORTFOLIO_GRPC", "portfolio:50051")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
@@ -114,6 +115,16 @@ def http_get(url: str):
             time.sleep(delay)
             delay *= 2
     return None
+
+
+def verify_user_exists(email: str):
+    r = http_get(f"{USERS_URL}/users/{email}")
+    if r is None:
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    if r.status_code == 404:
+        raise HTTPException(404, "Utente non trovato")
+    if r.status_code != 200:
+        raise HTTPException(502, "Errore nella verifica utente")
 
 
 def apply_on_portfolio(order: Order):
@@ -212,6 +223,7 @@ def create_order(
     created = False
     order = db.get(Order, key)
     if order is None:
+        verify_user_exists(email)
         order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
         db.add(order)
         try:
@@ -257,5 +269,7 @@ def get_order(order_id: str, db: Session = Depends(get_db)):
 
 @app.get("/orders", response_model=list[OrderOut])
 def list_orders(user_email: EmailStr, db: Session = Depends(get_db)):
-    q = select(Order).where(Order.user_email == user_email.strip().lower()).order_by(Order.created_at.desc())
+    email = user_email.strip().lower()
+    verify_user_exists(email)
+    q = select(Order).where(Order.user_email == email).order_by(Order.created_at.desc())
     return db.execute(q).scalars().all()

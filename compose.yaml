@@ -66,6 +66,7 @@ services:
       - "8004:8004"
     environment:
       DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:-orders}:${ORDERS_DB_PASSWORD:-changeme}@db-orders:5432/${ORDERS_DB_NAME:-orders}
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:-http://users:8001}
       MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
       PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:-portfolio:50051}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}

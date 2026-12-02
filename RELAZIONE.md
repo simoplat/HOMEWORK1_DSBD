@@ -7,7 +7,7 @@ Il sistema è suddiviso in quattro microservizi indipendenti, ciascuno con un pr
 
 1. **`users` (porta 8001, DB `db-users`)**: gestisce il ciclo di vita dell'utente (`email` come chiave primaria), esponendo creazione (`POST /users`), verifica esistenza (`GET /users/{email}`) e cancellazione (`DELETE /users/{email}`).
 2. **`market-data` (porta 8002, DB `db-market-data`)**: gestisce le watchlist (`watchlist`) e la serie storica giornaliera (`daily_prices`, una riga per coppia `(symbol, date)`). Interroga la fonte esterna `yfinance` all'aggiunta di un nuovo simbolo (storico di 1 mese) e tramite scheduler giornaliero.
-3. **`portfolio` (porta 8003 REST, 50051 gRPC, DB `db-portfolio`)**: mantiene saldo (`cash`), posizioni (`positions`) e registro di deduplicazione (`applied_orders`). Espone REST per apertura/lettura/cancellazione del portafoglio e gRPC (`Portfolio.ApplyOrder`) per l'applicazione atomica degli ordini.
+3. **`portfolio` (porta 8003 REST, 50051 gRPC, DB `db-portfolio`)**: mantiene saldo (`cash`), posizioni (`positions`) e registro di deduplicazione (`applied_orders`). Espone REST per apertura, lettura, ritiro simulato del cash (`POST /portfolios/{email}/withdraw`) e cancellazione del portafoglio a saldo/azioni zero (`DELETE /portfolios/{email}`), oltre a gRPC (`Portfolio.ApplyOrder`) per l'applicazione atomica degli ordini.
 4. **`orders` (porta 8004, DB `db-orders`)**: riceve gli ordini dal client con `Idempotency-Key`, legge l'ultima chiusura da `market-data`, invoca `portfolio.ApplyOrder` via gRPC e salva l'esito (`EXECUTED`, `REJECTED` o `PENDING`) insieme al prezzo e alla data usati.
 
 ### Stack tecnologico e igiene dei microservizi
@@ -18,9 +18,9 @@ Il sistema è suddiviso in quattro microservizi indipendenti, ciascuno con un pr
 ### Scelte e alternative considerate
 - **Comunicazione sincrona REST + gRPC**: come previsto dalla traccia, `orders -> portfolio` usa gRPC con Protobuf (`ApplyOrder`) per avere un contratto tipizzato e compatto sul percorso critico di esecuzione; le altre chiamate interne usano REST/JSON su HTTP sincrono, evitando l'introduzione di broker di messaggi o code non necessari in questo homework.
 - **Politica di cancellazione dell'utente (`DELETE /users/{email}`)**:
-  - *Alternative considerate*: (a) lasciare il portafoglio orfano dopo la cancellazione; (b) bloccare la cancellazione dell'utente richiedendo prima la liquidazione manuale e implementando un protocollo di prenotazione distribuita delle operazioni attive tra servizi.
-  - *Scelta adottata*: trattandosi di una piattaforma di paper trading senza denaro reale, `DELETE /users/{email}` esegue una **cancellazione in cascata sincrona e idempotente** prima verso `market-data` (`DELETE /watchlist/{email}`), `orders` (`DELETE /orders/users/{email}`) e `portfolio` (`DELETE /portfolios/{email}`), e solo al termine elimina la riga in `users`. Se un servizio collegato non è raggiungibile, `users` risponde `503` senza rimuovere l'utente, consentendo al client di ripetere la `DELETE` in sicurezza.
-  - *Limite noto*: senza transazioni distribuite (2PC/Saga), una richiesta concorrente di creazione portafoglio o ordine arrivata nell'istante in cui `DELETE /users/{email}` è già in corso può fallire o produrre dati temporaneamente orfani; abbiamo accettato questo trade-off per mantenere il sistema semplice e privo di lock distribuiti tra servizi.
+  - *Alternative considerate*: (a) cancellazione forzata in cascata che azzera anche eventuali posizioni aperte e saldo; (b) introduzione di una macchina a stati distribuita con tabella di prenotazione delle operazioni attive tra servizi.
+  - *Scelta adottata*: se l'utente ha aperto un portafoglio, può essere eliminato **solo quando non possiede azioni (`quantity == 0`) e il saldo è `0`** (`POST /portfolios/{email}/withdraw` simula il ritiro totale del cash solo in assenza di azioni aperte, restituendo `409` altrimenti). `DELETE /users/{email}` chiama per prima cosa `DELETE /portfolios/{email}`: se il portafoglio ha ancora cash o azioni, `portfolio` risponde `409 Conflict` e `users` propaga subito `409` **senza toccare** `watchlist`, `orders` o `users`, permettendo all'utente di vendere le azioni e ritirare il cash. Quando il portafoglio è vuoto (o inesistente), `users` procede con le `DELETE` idempotenti verso `market-data` (`DELETE /watchlist/{email}`) e `orders` (`DELETE /orders/users/{email}`), ed elimina infine la riga in `users`. Se un servizio non è raggiungibile risponde `503` rendendo la `DELETE` ripetibile.
+  - *Limite noto*: senza transazioni distribuite (2PC/Saga), una richiesta concorrente di apertura portafoglio o ordine arrivata nell'istante in cui `DELETE /users/{email}` è già in corso resta un trade-off accettato per mantenere l'architettura semplice e priva di lock distribuiti.
 
 ---
 
@@ -32,8 +32,8 @@ Tutte le chiamate remote hanno **timeout configurabili** (`HTTP_TIMEOUT=3s`, `GR
 |---|---|---|---|
 | `orders -> market-data` (`GET /prices/{symbol}/latest`) | HTTP GET | Intrinsecamente idempotente (sola lettura) | Retry su errori di rete e `5xx`. Se `market-data` non risponde, l'ordine resta `PENDING` (`202`). Se risponde `404`, l'ordine viene marcato `REJECTED` (`NO_PRICE`). |
 | `orders -> portfolio` (`ApplyOrder`) | gRPC | Idempotente tramite `order_id` (`applied_orders` PK) | Retry solo su `UNAVAILABLE` e `DEADLINE_EXCEEDED`. Errori definitivi (`INVALID_ARGUMENT`, ecc.) -> `REJECTED`. Se il timeout persiste, l'ordine resta `PENDING` (`202`) e il client può ritentare con la stessa `Idempotency-Key`. |
-| `portfolio -> users` e `market-data -> users` (`GET /users/{email}`) | HTTP GET | Intrinsecamente idempotente | Retry su errori di rete e `5xx`; `404` -> `404` al client; indisponibilità persistente -> `503`. |
-| `users -> market-data / orders / portfolio` (`DELETE`) | HTTP DELETE | Idempotente (`204` o `404` considerati successo) | Retry su errori di rete e `5xx`; se fallisce dopo i tentativi, `users` restituisce `503` senza eliminare la riga utente. |
+| `portfolio / market-data / orders -> users` (`GET /users/{email}`) | HTTP GET | Intrinsecamente idempotente | Retry su errori di rete e `5xx`; `404` -> `404` al client; indisponibilità persistente -> `503`. |
+| `users -> market-data / orders / portfolio` (`DELETE`) | HTTP DELETE | Idempotente (`204` o `404` considerati successo) | Retry su errori di rete e `5xx`. `portfolio` risponde `409` se il portafoglio non è vuoto (propagato subito senza toccare gli altri servizi); su errori transitori persistenti `users` restituisce `503`. |
 | `market-data -> yfinance` (`history`) | HTTPS (libreria) | Idempotente lato DB via `INSERT ... ON CONFLICT DO UPDATE` su `(symbol, date)` | Distingue assenza dati (`NO_DATA`) da errori di rete/rate-limit (`PROVIDER_ERROR`). |
 
 ### Garanzia dell'Invariante 2 (una sola applicazione per ordine)
@@ -59,7 +59,7 @@ I punti di conflitto tra richieste concorrenti sono risolti direttamente tramite
    - All'interno di `portfolio.ApplyOrder`, una singola transazione acquisisce un lock esclusivo di riga con `SELECT ... FROM portfolios WHERE user_email = :email FOR UPDATE`.
    - Gli ordini dello stesso utente vengono quindi serializzati: il secondo legge `cash` e `quantity` già aggiornati dal primo.
    - **Invariante 1 (saldi non negativi)** è garantito sia dal controllo applicativo sotto lock (`pf.cash >= total` per `BUY`, `held >= qty` per `SELL`) sia dai vincoli `CHECK (cash >= 0)` e `CHECK (quantity >= 0)` definiti sulle tabelle PostgreSQL.
-   - **Invariante 3 (conservazione del cash)** segue direttamente dall'atomicità della transazione che modifica `cash`, aggiorna `positions` e inserisce `applied_orders` in un unico `COMMIT` (con capitale iniziale `10000` e assenza di operazioni di deposito/prelievo).
+   - **Invariante 3 (conservazione del cash)** segue direttamente dall'atomicità della transazione che modifica `cash`, aggiorna `positions` e inserisce `applied_orders` in un unico `COMMIT` (con capitale iniziale `10000`, finché non viene eseguito il prelievo finale `POST /portfolios/{email}/withdraw` per la chiusura del conto, che azzera `cash` dopo la liquidazione di tutte le posizioni).
 
 ---
 

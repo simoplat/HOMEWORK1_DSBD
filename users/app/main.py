@@ -3,7 +3,7 @@ Microservizio users (porta 8001).
 
 POST   /users          Registra un utente (201, 409 se email gia' registrata)
 GET    /users/{email}  Verifica esistenza e restituisce i dati dell'utente (200, 404)
-DELETE /users/{email}  Cancella utente e dati associati negli altri servizi (204, 404, 503)
+DELETE /users/{email}  Cancella utente e dati associati (409 se portafoglio non vuoto, 503 se servizio giu')
 GET    /health
 """
 import asyncio
@@ -14,7 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
 from sqlalchemy import text
@@ -73,7 +73,7 @@ def norm(email: str) -> str:
     return email.strip().lower()
 
 
-def delete_remote_user_data(url: str, service_name: str) -> bool:
+def delete_remote_user_data(url: str, service_name: str, propagate_409: bool = False) -> bool:
     """DELETE idempotente (204 o 404 = successo) con retry su errori transitori."""
     headers = {"X-Request-ID": request_id_var.get()}
     delay = 0.3
@@ -82,6 +82,9 @@ def delete_remote_user_data(url: str, service_name: str) -> bool:
             r = httpx.delete(url, timeout=HTTP_TIMEOUT, headers=headers)
             if r.status_code in (204, 404):
                 return True
+            if propagate_409 and r.status_code == 409:
+                detail = "Portafoglio non vuoto: saldo e quantita' delle azioni devono essere zero"
+                raise HTTPException(status_code=409, detail=detail)
             logger.warning("%s ha risposto %s (tentativo %d)", service_name, r.status_code, attempt)
         except httpx.HTTPError as exc:
             logger.warning("%s non raggiungibile (tentativo %d): %s", service_name, attempt, type(exc).__name__)
@@ -122,18 +125,29 @@ def get_user(email: EmailStr, db: Session = Depends(get_db)):
 
 @app.delete("/users/{email}", status_code=204)
 def delete_user(email: EmailStr, db: Session = Depends(get_db)):
-    """Cancella in cascata watchlist, ordini e portafoglio (DELETE idempotenti), poi l'utente."""
+    """
+    Elimina prima il portafoglio (rifiuta con 409 se cash o azioni != 0 senza toccare altro),
+    poi pulisce watchlist e ordini e infine elimina l'utente.
+    """
     normalized_email = norm(email)
     user = db.get(User, normalized_email)
     if user is None:
         return JSONResponse({"detail": "Utente non trovato"}, status_code=404)
 
-    targets = [
+    if not delete_remote_user_data(
+        f"{PORTFOLIO_SERVICE_URL}/portfolios/{normalized_email}",
+        "portfolio",
+        propagate_409=True,
+    ):
+        return JSONResponse(
+            {"detail": "Servizio portfolio non raggiungibile, riprovare"},
+            status_code=503,
+        )
+
+    for service_name, url in (
         ("market-data", f"{MARKET_DATA_SERVICE_URL}/watchlist/{normalized_email}"),
         ("orders", f"{ORDERS_SERVICE_URL}/orders/users/{normalized_email}"),
-        ("portfolio", f"{PORTFOLIO_SERVICE_URL}/portfolios/{normalized_email}"),
-    ]
-    for service_name, url in targets:
+    ):
         if not delete_remote_user_data(url, service_name):
             return JSONResponse(
                 {"detail": f"Servizio {service_name} non raggiungibile, riprovare"},

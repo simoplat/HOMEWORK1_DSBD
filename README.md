@@ -18,6 +18,16 @@ cp .env.example .env   # opzionale: compose.yaml ha gia' valori di default
 docker compose up --build
 ```
 
+## Client web di test
+
+Dopo aver avviato i servizi, esegui:
+
+```bash
+python client_gui.py
+```
+
+Apri `http://127.0.0.1:8765` nel browser. Il client usa un proxy locale incluso nello script e non richiede dipendenze aggiuntive; il pulsante **Svuota terminale** cancella i risultati mostrati nella pagina. Per arrestare il server, premi `Ctrl+C` nel terminale.
+
 ## Flusso di test rapido
 
 ```bash
@@ -39,6 +49,10 @@ curl -X POST http://localhost:8004/orders \
 # 5. Verifica portafoglio e ordini
 curl http://localhost:8003/portfolios/mario@example.com
 curl "http://localhost:8004/orders?user_email=mario@example.com"
+
+# 6. Chiusura account (dopo aver venduto tutte le azioni): ritira il cash ed elimina l'utente
+curl -X POST http://localhost:8003/portfolios/mario@example.com/withdraw
+curl -X DELETE http://localhost:8001/users/mario@example.com
 ```
 
 Per i dettagli architetturali e le scelte progettuali consultare [RELAZIONE.md](RELAZIONE.md) e [database-schema.md](database-schema.md).

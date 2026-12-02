@@ -1,12 +1,12 @@
-"""Minuscolo client grafico (solo stdlib: tkinter + urllib) per testare la piattaforma."""
+"""Client web minimale (solo stdlib) per testare la piattaforma."""
 import json
 import threading
-import tkinter as tk
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
-from tkinter import scrolledtext, ttk
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
 
 URLS = {
     "users": "http://localhost:8001",
@@ -14,167 +14,277 @@ URLS = {
     "portfolio": "http://localhost:8003",
     "orders": "http://localhost:8004",
 }
+HOST = "127.0.0.1"
+PORT = 8765
+
+PAGE = """<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper Trading - Test Client</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202a36; background: #f3f5f7; }
+    * { box-sizing: border-box; }
+    body { max-width: 1080px; margin: 0 auto; padding: 28px 18px; }
+    h1 { margin: 0 0 4px; font-size: 1.65rem; }
+    .subtitle { margin: 0 0 22px; color: #667085; }
+    .panel { margin: 12px 0; padding: 16px; border: 1px solid #dfe3e8; border-radius: 8px; background: #fff; }
+    h2 { margin: 0 0 12px; font-size: 1rem; }
+    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; }
+    label { display: grid; gap: 4px; color: #475467; font-size: .82rem; }
+    input, select, button { min-height: 36px; border: 1px solid #cbd2da; border-radius: 5px; padding: 7px 9px; font: inherit; }
+    input, select { background: #fff; }
+    button { cursor: pointer; color: #fff; background: #315b91; border-color: #315b91; }
+    button:hover { background: #244875; }
+    button.secondary { color: #344054; background: #fff; border-color: #cbd2da; }
+    button.secondary:hover { background: #f2f4f7; }
+    .console-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .console-heading h2 { margin: 0; }
+    #output { min-height: 180px; max-height: 390px; margin-top: 12px; overflow: auto; padding: 12px; border-radius: 5px; color: #e6edf3; background: #17212b; font: .84rem/1.5 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .entry + .entry { margin-top: 12px; padding-top: 12px; border-top: 1px solid #394552; }
+    .entry-title { margin-bottom: 4px; color: #9dc2f2; }
+    @media (max-width: 600px) {
+      body { padding: 18px 12px; }
+      .panel { padding: 12px; }
+      .controls > * { flex: 1 1 140px; }
+      .controls button { flex-grow: 0; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Paper Trading</h1>
+  <p class="subtitle">Client web per testare i servizi della piattaforma.</p>
+
+  <section class="panel">
+    <h2>Utente e portafoglio</h2>
+    <div class="controls">
+      <label>Email
+        <input id="email" type="email" value="mario@example.com" autocomplete="email">
+      </label>
+      <button id="create-user">Crea utente</button>
+      <button id="get-user" class="secondary">Verifica</button>
+      <button id="delete-user" class="secondary">Elimina</button>
+      <button id="open-portfolio">Apri portafoglio</button>
+      <button id="get-portfolio" class="secondary">Stato portafoglio</button>
+      <button id="withdraw-cash" class="secondary">Ritira cash</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Watchlist e prezzi</h2>
+    <div class="controls">
+      <label>Simbolo
+        <input id="symbol" value="AAPL" maxlength="16">
+      </label>
+      <button id="add-watchlist">Segui</button>
+      <button id="get-watchlist" class="secondary">Watchlist</button>
+      <button id="latest-price" class="secondary">Ultimo prezzo</button>
+      <button id="history-price" class="secondary">Storico 30g</button>
+      <label>N giorni
+        <input id="days" type="number" value="5" min="1" max="365">
+      </label>
+      <button id="avg-price" class="secondary">Media</button>
+      <button id="collect">Raccogli (/collect)</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Ordini</h2>
+    <div class="controls">
+      <label>Lato
+        <select id="side"><option>BUY</option><option>SELL</option></select>
+      </label>
+      <label>Quantita'
+        <input id="qty" type="number" value="2" min="1" step="1">
+      </label>
+      <label>Idempotency-Key
+        <input id="idem-key" class="key" spellcheck="false">
+      </label>
+      <button id="new-key" class="secondary">Nuova key</button>
+      <button id="send-order">Invia ordine</button>
+      <button id="list-orders" class="secondary">Ordini utente</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="console-heading">
+      <h2>Terminale</h2>
+      <button id="clear-output" class="secondary">Svuota terminale</button>
+    </div>
+    <div id="output" role="log" aria-live="polite">I risultati delle richieste appariranno qui.</div>
+  </section>
+
+  <script>
+    const output = document.querySelector("#output");
+    const email = () => encodeURIComponent(document.querySelector("#email").value.trim().toLowerCase());
+    const symbol = () => encodeURIComponent(document.querySelector("#symbol").value.trim().toUpperCase());
+    const keyInput = document.querySelector("#idem-key");
+
+    function newKey() {
+      keyInput.value = crypto.randomUUID();
+    }
+
+    function showResult(title, body) {
+      if (output.textContent === "I risultati delle richieste appariranno qui.") {
+        output.textContent = "";
+      }
+      const entry = document.createElement("div");
+      entry.className = "entry";
+      const heading = document.createElement("div");
+      heading.className = "entry-title";
+      heading.textContent = title;
+      const content = document.createElement("div");
+      content.textContent = body;
+      entry.append(heading, content);
+      output.prepend(entry);
+    }
+
+    async function callApi(method, path, body = null, headers = {}) {
+      const requestId = crypto.randomUUID();
+      const requestHeaders = { "X-Request-ID": requestId, ...headers };
+      const options = { method, headers: requestHeaders };
+      if (body !== null) {
+        requestHeaders["Content-Type"] = "application/json";
+        options.body = JSON.stringify(body);
+      }
+      try {
+        const response = await fetch(`/api/${path}`, options);
+        const raw = await response.text();
+        let formatted = raw || "(vuoto)";
+        try {
+          formatted = raw ? JSON.stringify(JSON.parse(raw), null, 2) : "(vuoto)";
+        } catch (_) {}
+        const responseId = response.headers.get("X-Request-ID") || requestId;
+        showResult(`${method} /${path} -> ${response.status} (rid=${responseId})`, formatted);
+      } catch (error) {
+        showResult(`${method} /${path} -> ERRORE`, error.message);
+      }
+    }
+
+    document.querySelector("#create-user").onclick = () =>
+      callApi("POST", "users/users", { email: document.querySelector("#email").value.trim() });
+    document.querySelector("#get-user").onclick = () => callApi("GET", `users/users/${email()}`);
+    document.querySelector("#delete-user").onclick = () => callApi("DELETE", `users/users/${email()}`);
+    document.querySelector("#open-portfolio").onclick = () =>
+      callApi("POST", "portfolio/portfolios", { email: document.querySelector("#email").value.trim() });
+    document.querySelector("#get-portfolio").onclick = () => callApi("GET", `portfolio/portfolios/${email()}`);
+    document.querySelector("#withdraw-cash").onclick = () =>
+      callApi("POST", `portfolio/portfolios/${email()}/withdraw`);
+    document.querySelector("#add-watchlist").onclick = () =>
+      callApi("POST", "market/watchlist", {
+        user_email: document.querySelector("#email").value.trim(),
+        symbol: document.querySelector("#symbol").value.trim()
+      });
+    document.querySelector("#get-watchlist").onclick = () => callApi("GET", `market/watchlist/${email()}`);
+    document.querySelector("#latest-price").onclick = () =>
+      callApi("GET", `market/prices/${symbol()}/latest`);
+    document.querySelector("#history-price").onclick = () =>
+      callApi("GET", `market/prices/${symbol()}/history?days=30`);
+    document.querySelector("#avg-price").onclick = () =>
+      callApi("GET", `market/prices/${symbol()}/average?days=${encodeURIComponent(document.querySelector("#days").value.trim())}`);
+    document.querySelector("#collect").onclick = () => callApi("POST", "market/collect");
+    document.querySelector("#new-key").onclick = newKey;
+    document.querySelector("#send-order").onclick = () => {
+      const quantity = Number(document.querySelector("#qty").value);
+      if (!Number.isInteger(quantity) || quantity <= 0) {
+        showResult("POST /orders -> ERRORE INPUT", "La quantita' deve essere un intero positivo");
+        return;
+      }
+      callApi("POST", "orders/orders", {
+        user_email: document.querySelector("#email").value.trim(),
+        symbol: document.querySelector("#symbol").value.trim(),
+        side: document.querySelector("#side").value,
+        quantity
+      }, { "Idempotency-Key": keyInput.value.trim() });
+    };
+    document.querySelector("#list-orders").onclick = () =>
+      callApi("GET", `orders/orders?user_email=${email()}`);
+    document.querySelector("#clear-output").onclick = () => {
+      output.replaceChildren();
+    };
+    newKey();
+  </script>
+</body>
+</html>
+"""
 
 
-class TestClient(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("Paper Trading - Test Client")
-        self.geometry("760x560")
-
-        self.email = tk.StringVar(value="mario@example.com")
-        self.symbol = tk.StringVar(value="AAPL")
-        self.side = tk.StringVar(value="BUY")
-        self.qty = tk.StringVar(value="2")
-        self.days = tk.StringVar(value="5")
-        self.idem_key = tk.StringVar(value=str(uuid.uuid4()))
-
-        self._build_ui()
-
-    def _build_ui(self):
-        pad = {"padx": 6, "pady": 4}
-
-        # Riga 1: Utente + Portafoglio
-        f1 = ttk.LabelFrame(self, text="Utente & Portafoglio")
-        f1.pack(fill="x", **pad)
-        ttk.Label(f1, text="Email:").pack(side="left", padx=4)
-        ttk.Entry(f1, textvariable=self.email, width=26).pack(side="left", padx=4)
-        ttk.Button(f1, text="Crea Utente", command=self.create_user).pack(side="left", padx=2)
-        ttk.Button(f1, text="Verifica", command=self.get_user).pack(side="left", padx=2)
-        ttk.Button(f1, text="Elimina", command=self.delete_user).pack(side="left", padx=2)
-        ttk.Button(f1, text="Apri Portafoglio", command=self.open_portfolio).pack(side="left", padx=6)
-        ttk.Button(f1, text="Stato Portafoglio", command=self.get_portfolio).pack(side="left", padx=2)
-
-        # Riga 2: Market Data
-        f2 = ttk.LabelFrame(self, text="Watchlist & Prezzi")
-        f2.pack(fill="x", **pad)
-        ttk.Label(f2, text="Simbolo:").pack(side="left", padx=4)
-        ttk.Entry(f2, textvariable=self.symbol, width=10).pack(side="left", padx=4)
-        ttk.Button(f2, text="Segui", command=self.add_watchlist).pack(side="left", padx=2)
-        ttk.Button(f2, text="Watchlist", command=self.get_watchlist).pack(side="left", padx=2)
-        ttk.Button(f2, text="Ultimo", command=self.latest_price).pack(side="left", padx=2)
-        ttk.Button(f2, text="Storico 30g", command=self.history_price).pack(side="left", padx=2)
-        ttk.Label(f2, text="N:").pack(side="left", padx=(6, 2))
-        ttk.Entry(f2, textvariable=self.days, width=4).pack(side="left")
-        ttk.Button(f2, text="Media", command=self.avg_price).pack(side="left", padx=2)
-        ttk.Button(f2, text="Raccogli (/collect)", command=self.collect).pack(side="left", padx=6)
-
-        # Riga 3: Ordini
-        f3 = ttk.LabelFrame(self, text="Ordini (usa la stessa Idempotency-Key per testare i retry)")
-        f3.pack(fill="x", **pad)
-        ttk.Combobox(f3, textvariable=self.side, values=["BUY", "SELL"], width=6, state="readonly").pack(
-            side="left", padx=4
-        )
-        ttk.Label(f3, text="Qty:").pack(side="left")
-        ttk.Entry(f3, textvariable=self.qty, width=6).pack(side="left", padx=4)
-        ttk.Label(f3, text="Key:").pack(side="left")
-        ttk.Entry(f3, textvariable=self.idem_key, width=36).pack(side="left", padx=4)
-        ttk.Button(f3, text="Nuova Key", command=lambda: self.idem_key.set(str(uuid.uuid4()))).pack(
-            side="left", padx=2
-        )
-        ttk.Button(f3, text="Invia Ordine", command=self.send_order).pack(side="left", padx=4)
-        ttk.Button(f3, text="Ordini Utente", command=self.list_orders).pack(side="left", padx=2)
-
-        # Output
-        self.out = scrolledtext.ScrolledText(self, font=("Consolas", 9))
-        self.out.pack(fill="both", expand=True, **pad)
-
-    def _call(self, method: str, url: str, body: dict | None = None, headers: dict | None = None):
-        def worker():
-            req_headers = {"X-Request-ID": str(uuid.uuid4()), **(headers or {})}
-            data = None
-            if body is not None:
-                data = json.dumps(body).encode()
-                req_headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-            try:
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    raw = resp.read().decode()
-                    rid = resp.headers.get("X-Request-ID", "-")
-                    self._show(f"{method} {url} -> {resp.status} (rid={rid})", raw)
-            except urllib.error.HTTPError as exc:
-                raw = exc.read().decode()
-                rid = exc.headers.get("X-Request-ID", "-") if exc.headers else "-"
-                self._show(f"{method} {url} -> {exc.code} (rid={rid})", raw)
-            except Exception as exc:
-                self._show(f"{method} {url} -> ERRORE", str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _show(self, header: str, body: str):
-        try:
-            pretty = json.dumps(json.loads(body), indent=2, ensure_ascii=False) if body else "(vuoto)"
-        except Exception:
-            pretty = body or "(vuoto)"
-        self.after(0, lambda: self._append(f"=== {header} ===\n{pretty}\n\n"))
-
-    def _append(self, text: str):
-        self.out.insert("1.0", text)
-
-    def _email(self) -> str:
-        return urllib.parse.quote(self.email.get().strip().lower())
-
-    def _sym(self) -> str:
-        return urllib.parse.quote(self.symbol.get().strip().upper())
-
-    def create_user(self):
-        self._call("POST", f"{URLS['users']}/users", {"email": self.email.get().strip()})
-
-    def get_user(self):
-        self._call("GET", f"{URLS['users']}/users/{self._email()}")
-
-    def delete_user(self):
-        self._call("DELETE", f"{URLS['users']}/users/{self._email()}")
-
-    def open_portfolio(self):
-        self._call("POST", f"{URLS['portfolio']}/portfolios", {"email": self.email.get().strip()})
-
-    def get_portfolio(self):
-        self._call("GET", f"{URLS['portfolio']}/portfolios/{self._email()}")
-
-    def add_watchlist(self):
-        self._call(
-            "POST",
-            f"{URLS['market']}/watchlist",
-            {"user_email": self.email.get().strip(), "symbol": self.symbol.get().strip()},
-        )
-
-    def get_watchlist(self):
-        self._call("GET", f"{URLS['market']}/watchlist/{self._email()}")
-
-    def latest_price(self):
-        self._call("GET", f"{URLS['market']}/prices/{self._sym()}/latest")
-
-    def history_price(self):
-        self._call("GET", f"{URLS['market']}/prices/{self._sym()}/history?days=30")
-
-    def avg_price(self):
-        self._call("GET", f"{URLS['market']}/prices/{self._sym()}/average?days={self.days.get().strip()}")
-
-    def collect(self):
-        self._call("POST", f"{URLS['market']}/collect")
-
-    def send_order(self):
-        try:
-            qty = int(self.qty.get().strip())
-        except ValueError:
-            self._show("POST /orders -> ERRORE INPUT", "La quantita' deve essere un intero")
+class ClientHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            page = PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
             return
-        self._call(
-            "POST",
-            f"{URLS['orders']}/orders",
-            {
-                "user_email": self.email.get().strip(),
-                "symbol": self.symbol.get().strip(),
-                "side": self.side.get(),
-                "quantity": qty,
-            },
-            headers={"Idempotency-Key": self.idem_key.get().strip()},
-        )
+        self._proxy()
 
-    def list_orders(self):
-        self._call("GET", f"{URLS['orders']}/orders?user_email={self._email()}")
+    def do_POST(self):
+        self._proxy()
+
+    def do_DELETE(self):
+        self._proxy()
+
+    def _proxy(self):
+        parsed = urlsplit(self.path)
+        parts = parsed.path.split("/", 3)
+        if len(parts) != 4 or parts[1] != "api" or parts[2] not in URLS:
+            self._send_json(404, {"detail": "Percorso non trovato"})
+            return
+
+        service, upstream_path = parts[2], parts[3]
+        target = f"{URLS[service]}/{upstream_path}"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        content_length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_length) if content_length else None
+        headers = {
+            "X-Request-ID": self.headers.get("X-Request-ID", str(uuid.uuid4())),
+        }
+        for header in ("Content-Type", "Idempotency-Key"):
+            if self.headers.get(header):
+                headers[header] = self.headers[header]
+
+        request = urllib.request.Request(
+            target, data=body, headers=headers, method=self.command
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                self._send_upstream_response(response.status, response.read(), response.headers)
+        except urllib.error.HTTPError as error:
+            self._send_upstream_response(error.code, error.read(), error.headers)
+        except urllib.error.URLError as error:
+            self._send_json(502, {"detail": f"Servizio {service} non raggiungibile: {error.reason}"})
+
+    def _send_upstream_response(self, status, body, headers):
+        self.send_response(status)
+        self.send_header("Content-Type", headers.get("Content-Type", "application/json"))
+        request_id = headers.get("X-Request-ID")
+        if request_id:
+            self.send_header("X-Request-ID", request_id)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _send_json(self, status, body):
+        encoded = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
 
 
 if __name__ == "__main__":
-    TestClient().mainloop()
+    server = ThreadingHTTPServer((HOST, PORT), ClientHandler)
+    print(f"Client web disponibile su http://{HOST}:{PORT} (Ctrl+C per terminare)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nClient web arrestato.")
+    finally:
+        server.server_close()

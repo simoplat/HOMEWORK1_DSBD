@@ -18,3 +18,7 @@ class PortfolioOut(BaseModel):
     user_email: str
     cash: Decimal
     positions: list[PositionOut]
+
+
+class CashWithdrawalOut(BaseModel):
+    withdrawn: Decimal
