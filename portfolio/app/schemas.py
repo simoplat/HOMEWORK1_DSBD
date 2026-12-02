@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from pydantic import BaseModel, ConfigDict, EmailStr
 
 
@@ -16,7 +14,6 @@ class PositionOut(BaseModel):
 class PortfolioOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     user_email: str
-    initial_cash: Decimal
     cash: Decimal
     positions: list[PositionOut]
 

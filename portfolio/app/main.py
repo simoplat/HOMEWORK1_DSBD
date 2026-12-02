@@ -137,7 +137,7 @@ def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
     operation_id = reserve_user_operation(email, "PORTFOLIO_CREATE")
     try:
-        pf = Portfolio(user_email=email, initial_cash=INITIAL_CASH, cash=INITIAL_CASH)
+        pf = Portfolio(user_email=email, cash=INITIAL_CASH)
         db.add(pf)
         try:
             db.commit()  # la PK decide tra due aperture concorrenti: ne vince una sola

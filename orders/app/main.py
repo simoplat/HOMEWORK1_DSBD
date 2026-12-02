@@ -1,9 +1,10 @@
 """
 Microservizio orders (porta 8004).
 
-POST /orders                Inserisce un ordine. Header opzionale ma consigliato: Idempotency-Key (UUID).
+POST /orders                Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
                             201 nuovo ordine | 200 replay di un ordine gia' noto | 202 esito non ancora noto
                             (riprovare con la stessa chiave) | 404 utente | 409 chiave riusata con altro payload
+                            | 422 header assente o UUID non valido
 GET  /orders/{id}           Un ordine
 GET  /orders?user_email=    Ordini di un utente
 GET  /health
@@ -46,6 +47,20 @@ GRPC_TIMEOUT = float(os.getenv("GRPC_TIMEOUT", "3"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 Q = Decimal("0.0001")
 RETRYABLE = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
+DEFINITIVE_FAILURES = (
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.NOT_FOUND,
+    grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNAUTHENTICATED,
+    grpc.StatusCode.UNIMPLEMENTED,
+)
+
+
+class DefinitivePortfolioError(Exception):
+    def __init__(self, code: grpc.StatusCode):
+        self.code = code
+        super().__init__(code.name)
 
 channel = grpc.insecure_channel(PORTFOLIO_GRPC)
 stub = pb2_grpc.PortfolioStub(channel)
@@ -166,6 +181,8 @@ def apply_on_portfolio(order: Order):
             return stub.ApplyOrder(req, timeout=GRPC_TIMEOUT, metadata=meta)
         except grpc.RpcError as exc:
             logger.warning("gRPC ApplyOrder %s (tentativo %d)", exc.code().name, attempt)
+            if exc.code() in DEFINITIVE_FAILURES:
+                raise DefinitivePortfolioError(exc.code()) from exc
             if exc.code() not in RETRYABLE or attempt == MAX_ATTEMPTS:
                 return None
             time.sleep(delay)
@@ -204,9 +221,12 @@ def process(order: Order, db: Session) -> Order:
         db.refresh(order)
 
     # 2) Applicazione al portafoglio (gRPC)
-    res = apply_on_portfolio(order)
+    try:
+        res = apply_on_portfolio(order)
+    except DefinitivePortfolioError as exc:
+        return reject(order, db, f"PORTFOLIO_RPC_{exc.code.name}")
     if res is None:
-        return order  # portfolio irraggiungibile: PENDING, ritentabile senza rischi
+        return order  # esito ambiguo: PENDING, ripetere con la stessa chiave
     if res.status == pb2.APPLIED:
         order.status, order.reason = "EXECUTED", None
     else:
@@ -224,12 +244,8 @@ def health(db: Session = Depends(get_db)):
 
 @app.post("/orders", response_model=OrderOut, status_code=201)
 def create_order(body: OrderCreate, response: Response, db: Session = Depends(get_db),
-                 idempotency_key: str | None = Header(default=None)):
-    key = idempotency_key or str(uuid.uuid4())
-    try:
-        uuid.UUID(key)
-    except ValueError:
-        raise HTTPException(422, "Idempotency-Key deve essere un UUID")
+                 idempotency_key: uuid.UUID = Header(..., alias="Idempotency-Key")):
+    key = str(idempotency_key)
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
 
     order = db.get(Order, key)

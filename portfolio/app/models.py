@@ -14,7 +14,6 @@ def utcnow():
 class Portfolio(Base):
     __tablename__ = "portfolios"
     user_email: Mapped[str] = mapped_column(String(255), primary_key=True)
-    initial_cash: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     cash: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     positions: Mapped[list["Position"]] = relationship(cascade="all, delete-orphan", lazy="selectin")

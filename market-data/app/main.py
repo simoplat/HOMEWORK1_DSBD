@@ -13,7 +13,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .database import Base, engine, SessionLocal, get_db
 from .models import WatchlistItem, DailyPrice
-from .schemas import WatchlistRequest, OHLCVResponse, AveragePriceResponse
+from .schemas import (
+    AveragePriceResponse,
+    OHLCVResponse,
+    PriceCollectionResult,
+    PriceCollectionSummary,
+    WatchlistRequest,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [MARKET-DATA] %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -21,23 +27,32 @@ logger = logging.getLogger(__name__)
 USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
 INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
+# Keep provider failures distinct from an empty history response.
+yf.config.debug.hide_exceptions = False
 
 
 # --- Funzioni di raccolta da Yahoo Finance ---
 
-def fetch_and_store_prices(symbol: str, period: str = "5d") -> int:
+def fetch_and_store_prices(symbol: str, period: str = "5d") -> PriceCollectionResult:
     """Scarica i dati OHLCV da yfinance e li salva in modo idempotente (1 riga per symbol e date)."""
     sym = symbol.upper().strip()
     try:
         ticker = yf.Ticker(sym)
         hist = ticker.history(period=period, interval="1d", auto_adjust=False)
-    except Exception as e:
-        logger.error(f"Errore download yfinance per {sym}: {e}")
-        return 0
+    except (
+        yf.exceptions.YFTickerMissingError,
+        yf.exceptions.YFPricesMissingError,
+        yf.exceptions.YFTzMissingError,
+    ) as exc:
+        logger.warning("Nessuno storico restituito per %s: %s", sym, type(exc).__name__)
+        return PriceCollectionResult(symbol=sym, status="NO_DATA")
+    except (yf.exceptions.YFException, OSError) as exc:
+        logger.error("Provider prezzi non disponibile per %s: %s", sym, type(exc).__name__)
+        return PriceCollectionResult(symbol=sym, status="PROVIDER_ERROR")
 
     if hist.empty:
         logger.warning(f"Nessun dato restituito da yfinance per {sym}")
-        return 0
+        return PriceCollectionResult(symbol=sym, status="NO_DATA")
 
     rows_saved = 0
     with SessionLocal() as db:
@@ -66,10 +81,10 @@ def fetch_and_store_prices(symbol: str, period: str = "5d") -> int:
         db.commit()
 
     logger.info(f"Salvate/aggiornate {rows_saved} righe per {sym} (period={period})")
-    return rows_saved
+    return PriceCollectionResult(symbol=sym, status="UPDATED", rows_saved=rows_saved)
 
 
-def collect_all_watched_symbols():
+def collect_all_watched_symbols() -> list[PriceCollectionResult]:
     """Job giornaliero: raccoglie i prezzi di tutti i simboli unici presenti nelle watchlist."""
     logger.info("Avvio raccolta giornaliera prezzi watchlist...")
     with SessionLocal() as db:
@@ -77,11 +92,26 @@ def collect_all_watched_symbols():
 
     if not symbols:
         logger.info("Nessun simbolo presente nelle watchlist.")
-        return
+        return []
 
-    for sym in symbols:
-        fetch_and_store_prices(sym, period="5d")
-    logger.info("Raccolta giornaliera completata.")
+    results = [fetch_and_store_prices(sym, period="5d") for sym in symbols]
+    updated = sum(result.status == "UPDATED" for result in results)
+    no_data = sum(result.status == "NO_DATA" for result in results)
+    failures = [result.symbol for result in results if result.status == "PROVIDER_ERROR"]
+    if failures:
+        logger.error(
+            "Raccolta giornaliera parziale: aggiornati=%d senza_dati=%d errori=%s",
+            updated,
+            no_data,
+            ",".join(failures),
+        )
+    else:
+        logger.info(
+            "Raccolta giornaliera completata: aggiornati=%d senza_dati=%d",
+            updated,
+            no_data,
+        )
+    return results
 
 
 # --- Lifespan (creazione tabelle + avvio scheduler alle 22:15 ora italiana) ---
@@ -198,13 +228,18 @@ def add_to_watchlist(item: WatchlistRequest, db: Session = Depends(get_db)):
         ).scalar()
 
         if existing_count == 0:
-            rows = fetch_and_store_prices(sym, period="1mo")
-            if rows == 0:
+            collection = fetch_and_store_prices(sym, period="1mo")
+            if collection.status == "PROVIDER_ERROR":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Provider prezzi temporaneamente non disponibile",
+                )
+            if collection.status == "NO_DATA":
                 db.query(WatchlistItem).filter_by(user_email=email, symbol=sym).delete()
                 db.commit()
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Simbolo '{sym}' non valido o nessun dato disponibile",
+                    detail=f"Nessuno storico disponibile per il simbolo '{sym}'",
                 )
 
         return {"user_email": email, "symbol": sym, "status": "added"}
@@ -339,7 +374,22 @@ def get_average_close(
 
 # --- Endpoint manuale per forzare la raccolta in fase di test/demo ---
 
-@app.post("/collect")
-def trigger_manual_collection():
-    collect_all_watched_symbols()
-    return {"status": "collection completed"}
+@app.post(
+    "/collect",
+    response_model=PriceCollectionSummary,
+    responses={
+        status.HTTP_207_MULTI_STATUS: {
+            "model": PriceCollectionSummary,
+            "description": "Raccolta parziale con errori del provider",
+        }
+    },
+)
+def trigger_manual_collection(response: Response):
+    results = collect_all_watched_symbols()
+    has_failures = any(result.status == "PROVIDER_ERROR" for result in results)
+    if has_failures:
+        response.status_code = status.HTTP_207_MULTI_STATUS
+    return PriceCollectionSummary(
+        status="PARTIAL_FAILURE" if has_failures else "COMPLETED",
+        results=results,
+    )

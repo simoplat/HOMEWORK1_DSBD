@@ -1,4 +1,6 @@
 from datetime import date
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -22,3 +24,14 @@ class AveragePriceResponse(BaseModel):
     days_requested: int
     days_used: int
     average_close: float
+
+
+class PriceCollectionResult(BaseModel):
+    symbol: str
+    status: Literal["UPDATED", "NO_DATA", "PROVIDER_ERROR"]
+    rows_saved: int = 0
+
+
+class PriceCollectionSummary(BaseModel):
+    status: Literal["COMPLETED", "PARTIAL_FAILURE"]
+    results: list[PriceCollectionResult]
