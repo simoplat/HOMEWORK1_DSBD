@@ -3,17 +3,16 @@ name: paper-trading
 services:
   users:
     build: ./users
-    image: users:1.1
+    image: users:1.2
     ports:
       - "8001:8001"
     environment:
-      DATABASE_URL: postgresql+psycopg://${USERS_DB_USER:?set it in .env}:${USERS_DB_PASSWORD:?set it in .env}@db-users:5432/${USERS_DB_NAME:?set it in .env}
-      PORTFOLIO_SERVICE_URL: ${PORTFOLIO_SERVICE_URL:?set it in .env}
+      DATABASE_URL: postgresql+psycopg://${USERS_DB_USER:-users}:${USERS_DB_PASSWORD:-changeme}@db-users:5432/${USERS_DB_NAME:-users}
+      PORTFOLIO_SERVICE_URL: ${PORTFOLIO_SERVICE_URL:-http://portfolio:8003}
       MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
       ORDERS_SERVICE_URL: ${ORDERS_SERVICE_URL:-http://orders:8004}
-      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
-      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
-      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
     networks:
       - services-net
       - users-net
@@ -24,14 +23,14 @@ services:
 
   market-data:
     build: ./market-data
-    image: market-data:1.1
+    image: market-data:1.2
     ports:
       - "8002:8002"
     environment:
-      DATABASE_URL: postgresql+psycopg://${MARKET_DB_USER:?set it in .env}:${MARKET_DB_PASSWORD:?set it in .env}@db-market-data:5432/${MARKET_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
-      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
-      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
+      DATABASE_URL: postgresql+psycopg://${MARKET_DB_USER:-market}:${MARKET_DB_PASSWORD:-changeme}@db-market-data:5432/${MARKET_DB_NAME:-market}
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:-http://users:8001}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
     networks:
       - services-net
       - market-data-net
@@ -40,12 +39,54 @@ services:
         condition: service_healthy
     restart: on-failure
 
+  portfolio:
+    build: ./portfolio
+    image: portfolio:1.2
+    ports:
+      - "8003:8003"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:-portfolio}:${PORTFOLIO_DB_PASSWORD:-changeme}@db-portfolio:5432/${PORTFOLIO_DB_NAME:-portfolio}
+      USERS_SERVICE_URL: ${USERS_SERVICE_URL:-http://users:8001}
+      INITIAL_CASH: ${INITIAL_CASH:-10000}
+      GRPC_PORT: ${GRPC_PORT:-50051}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+    networks:
+      - services-net
+      - portfolio-net
+    depends_on:
+      db-portfolio:
+        condition: service_healthy
+    restart: on-failure
+
+  orders:
+    build: ./orders
+    image: orders:1.2
+    ports:
+      - "8004:8004"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:-orders}:${ORDERS_DB_PASSWORD:-changeme}@db-orders:5432/${ORDERS_DB_NAME:-orders}
+      MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
+      PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:-portfolio:50051}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
+      GRPC_TIMEOUT: ${GRPC_TIMEOUT:-3}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+    networks:
+      - services-net
+      - orders-net
+    depends_on:
+      db-orders:
+        condition: service_healthy
+      portfolio:
+        condition: service_started
+    restart: on-failure
+
   db-users:
     image: postgres:17
     environment:
-      POSTGRES_USER: ${USERS_DB_USER:?set it in .env}
-      POSTGRES_PASSWORD: ${USERS_DB_PASSWORD:?set it in .env}
-      POSTGRES_DB: ${USERS_DB_NAME:?set it in .env}
+      POSTGRES_USER: ${USERS_DB_USER:-users}
+      POSTGRES_PASSWORD: ${USERS_DB_PASSWORD:-changeme}
+      POSTGRES_DB: ${USERS_DB_NAME:-users}
     volumes:
       - users-data:/var/lib/postgresql/data
     networks:
@@ -60,9 +101,9 @@ services:
   db-market-data:
     image: postgres:17
     environment:
-      POSTGRES_USER: ${MARKET_DB_USER:?set it in .env}
-      POSTGRES_PASSWORD: ${MARKET_DB_PASSWORD:?set it in .env}
-      POSTGRES_DB: ${MARKET_DB_NAME:?set it in .env}
+      POSTGRES_USER: ${MARKET_DB_USER:-market}
+      POSTGRES_PASSWORD: ${MARKET_DB_PASSWORD:-changeme}
+      POSTGRES_DB: ${MARKET_DB_NAME:-market}
     volumes:
       - market-data-vol:/var/lib/postgresql/data
     networks:
@@ -74,58 +115,12 @@ services:
       retries: 5
       start_period: 10s
 
-  portfolio:
-    build: ./portfolio
-    image: portfolio:1.0
-    ports:
-      - "8003:8003"
-    environment:
-      DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:?set it in .env}:${PORTFOLIO_DB_PASSWORD:?set it in .env}@db-portfolio:5432/${PORTFOLIO_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
-      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
-      INITIAL_CASH: ${INITIAL_CASH:?set it in .env}
-      GRPC_PORT: ${GRPC_PORT:?set it in .env}
-      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
-      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
-    networks:
-      - services-net
-      - portfolio-net
-    depends_on:
-      db-portfolio:
-        condition: service_healthy
-    restart: on-failure
-
-  orders:
-    build: ./orders
-    image: orders:1.0
-    ports:
-      - "8004:8004"
-    environment:
-      DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:?set it in .env}:${ORDERS_DB_PASSWORD:?set it in .env}@db-orders:5432/${ORDERS_DB_NAME:?set it in .env}
-      USERS_SERVICE_URL: ${USERS_SERVICE_URL:?set it in .env}
-      INTERNAL_OPERATIONS_TOKEN: ${INTERNAL_OPERATIONS_TOKEN:?set it in .env}
-      MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:?set it in .env}
-      PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:?set it in .env}
-      HTTP_TIMEOUT: ${HTTP_TIMEOUT:?set it in .env}
-      GRPC_TIMEOUT: ${GRPC_TIMEOUT:?set it in .env}
-      MAX_ATTEMPTS: ${MAX_ATTEMPTS:?set it in .env}
-    networks:
-      - services-net
-      - orders-net
-    depends_on:
-      db-orders:
-        condition: service_healthy
-      portfolio:
-        condition: service_started
-    restart: on-failure
-
-
   db-portfolio:
     image: postgres:17
     environment:
-      POSTGRES_USER: ${PORTFOLIO_DB_USER:?set it in .env}
-      POSTGRES_PASSWORD: ${PORTFOLIO_DB_PASSWORD:?set it in .env}
-      POSTGRES_DB: ${PORTFOLIO_DB_NAME:?set it in .env}
+      POSTGRES_USER: ${PORTFOLIO_DB_USER:-portfolio}
+      POSTGRES_PASSWORD: ${PORTFOLIO_DB_PASSWORD:-changeme}
+      POSTGRES_DB: ${PORTFOLIO_DB_NAME:-portfolio}
     volumes:
       - portfolio-data:/var/lib/postgresql/data
     networks:
@@ -140,9 +135,9 @@ services:
   db-orders:
     image: postgres:17
     environment:
-      POSTGRES_USER: ${ORDERS_DB_USER:?set it in .env}
-      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD:?set it in .env}
-      POSTGRES_DB: ${ORDERS_DB_NAME:?set it in .env}
+      POSTGRES_USER: ${ORDERS_DB_USER:-orders}
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD:-changeme}
+      POSTGRES_DB: ${ORDERS_DB_NAME:-orders}
     volumes:
       - orders-data:/var/lib/postgresql/data
     networks:

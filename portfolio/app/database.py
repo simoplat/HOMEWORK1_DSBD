@@ -2,7 +2,7 @@ import logging
 import os
 import time
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -26,15 +26,11 @@ def get_db():
 
 
 def init_db(retries: int = 30):
-    """Attende il database e crea le tabelle (come fa users)."""
+    """Attende il database e crea le tabelle."""
     from . import models  # noqa: F401
     for attempt in range(1, retries + 1):
         try:
             Base.metadata.create_all(engine)
-            with engine.begin() as connection:
-                connection.execute(
-                    text("ALTER TABLE portfolios DROP COLUMN IF EXISTS initial_cash")
-                )
             logger.info("Database pronto, tabelle create/verificate")
             return
         except OperationalError as exc:

@@ -1,13 +1,13 @@
 """
 Microservizio orders (porta 8004).
 
-POST /orders                Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
-                            201 nuovo ordine | 200 replay di un ordine gia' noto | 202 esito non ancora noto
-                            (riprovare con la stessa chiave) | 404 utente | 409 chiave riusata con altro payload
-                            | 422 header assente o UUID non valido
-GET  /orders/{id}           Un ordine
-GET  /orders?user_email=    Ordini di un utente
-GET  /health
+POST   /orders                Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
+                              201 nuovo | 200 replay | 202 PENDING (riprovare con stessa chiave)
+                              409 chiave riusata con payload diverso | 422 payload o chiave non validi
+GET    /orders/{id}           Un ordine
+GET    /orders?user_email=    Ordini di un utente
+DELETE /orders/users/{email}  Elimina gli ordini di un utente (usato alla cancellazione utente)
+GET    /health
 """
 import asyncio
 import logging
@@ -23,7 +23,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import EmailStr
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -38,8 +38,6 @@ from .schemas import OrderCreate, OrderOut
 setup_logging()
 logger = logging.getLogger("orders")
 
-USERS_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
-INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 MARKET_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
 PORTFOLIO_GRPC = os.getenv("PORTFOLIO_GRPC", "portfolio:50051")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
@@ -61,6 +59,7 @@ class DefinitivePortfolioError(Exception):
     def __init__(self, code: grpc.StatusCode):
         self.code = code
         super().__init__(code.name)
+
 
 channel = grpc.insecure_channel(PORTFOLIO_GRPC)
 stub = pb2_grpc.PortfolioStub(channel)
@@ -99,9 +98,8 @@ app.add_exception_handler(OperationalError, db_unavailable)
 app.add_exception_handler(PoolTimeoutError, db_unavailable)
 
 
-# ---------------- chiamate remote ----------------
 def http_get(url: str):
-    """GET idempotente: retry con backoff su errori di rete e 5xx. None se il servizio non risponde."""
+    """GET idempotente con retry e backoff su errori di rete e 5xx."""
     headers = {"X-Request-ID": request_id_var.get()}
     delay = 0.3
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -118,62 +116,16 @@ def http_get(url: str):
     return None
 
 
-def reserve_user_operation(email: str, side: str) -> str:
-    operation_id = str(uuid.uuid4())
-    operation_type = "ORDER_SELL" if side == "SELL" else "ORDER_BUY"
-    if not INTERNAL_OPERATIONS_TOKEN:
-        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato")
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    try:
-        r = httpx.post(
-            f"{USERS_URL}/users/{email}/operations/{operation_id}",
-            json={"operation_type": operation_type},
-            timeout=HTTP_TIMEOUT,
-            headers={
-                "X-Request-ID": request_id_var.get(),
-                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
-            },
-        )
-    except httpx.RequestError as exc:
-        logger.error("Prenotazione ordine non riuscita (operation_id=%s): %s",
-                     operation_id, type(exc).__name__)
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    if r.status_code not in (200, 201):
-        if r.status_code in (404, 409):
-            raise HTTPException(r.status_code, "Operazione non consentita per l'utente")
-        logger.error("Prenotazione ordine operation_id=%s ha risposto %s",
-                     operation_id, r.status_code)
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    return operation_id
-
-
-def release_user_operation(email: str, operation_id: str):
-    if not INTERNAL_OPERATIONS_TOKEN:
-        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato (operation_id=%s)", operation_id)
-        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
-    try:
-        r = httpx.delete(
-            f"{USERS_URL}/users/{email}/operations/{operation_id}",
-            timeout=HTTP_TIMEOUT,
-            headers={
-                "X-Request-ID": request_id_var.get(),
-                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
-            },
-        )
-    except httpx.RequestError as exc:
-        logger.error("Rilascio prenotazione ordine non riuscito (operation_id=%s): %s",
-                     operation_id, type(exc).__name__)
-        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
-    if r.status_code not in (204, 404):
-        logger.error("Rilascio prenotazione %s ha risposto %s", operation_id, r.status_code)
-        raise HTTPException(503, "Prenotazione ordine non rilasciata; riprovare la chiusura")
-
-
 def apply_on_portfolio(order: Order):
-    """ApplyOrder e' idempotente (order_id): il retry e' sicuro anche dopo DEADLINE_EXCEEDED."""
-    req = pb2.ApplyOrderRequest(order_id=order.id, user_email=order.user_email, symbol=order.symbol,
-                                side=pb2.Side.Value(order.side), quantity=order.quantity,
-                                price=str(order.price))
+    """ApplyOrder e' idempotente su order_id: il retry e' sicuro anche dopo DEADLINE_EXCEEDED."""
+    req = pb2.ApplyOrderRequest(
+        order_id=order.id,
+        user_email=order.user_email,
+        symbol=order.symbol,
+        side=pb2.Side.Value(order.side),
+        quantity=order.quantity,
+        price=str(order.price),
+    )
     meta = (("x-request-id", request_id_var.get()),)
     delay = 0.3
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -189,7 +141,6 @@ def apply_on_portfolio(order: Order):
             delay *= 2
 
 
-# ---------------- logica ordine ----------------
 def reject(order: Order, db: Session, reason: str) -> Order:
     order.status, order.reason = "REJECTED", reason
     db.commit()
@@ -198,13 +149,12 @@ def reject(order: Order, db: Session, reason: str) -> Order:
 
 
 def process(order: Order, db: Session) -> Order:
-    # 1) Prezzo: letto una volta e fissato sull'ordine. Un retry riusa quello salvato, cosi' l'esito
-    #    registrato coincide sempre con il prezzo applicato dal portfolio. Se due richieste
-    #    concorrenti lo leggono insieme, vince la prima scrittura (WHERE price IS NULL).
+    # 1) Fissa il prezzo letto da market-data sull'ordine prima della chiamata gRPC,
+    #    cosi' un eventuale retry usa esattamente lo stesso prezzo e la stessa data.
     if order.price is None:
         r = http_get(f"{MARKET_URL}/prices/{order.symbol}/latest")
         if r is None:
-            return order  # market-data giu': resta PENDING, il client riprova con la stessa chiave
+            return order  # market-data non raggiungibile -> resta PENDING
         if r.status_code != 200:
             return reject(order, db, "NO_PRICE")
         try:
@@ -215,18 +165,18 @@ def process(order: Order, db: Session) -> Order:
             return reject(order, db, "INVALID_PRICE")
         if price <= 0:
             return reject(order, db, "INVALID_PRICE")
-        db.execute(update(Order).where(Order.id == order.id, Order.price.is_(None))
-                   .values(price=price, price_date=price_date))
+        order.price = price
+        order.price_date = price_date
         db.commit()
-        db.refresh(order)
 
-    # 2) Applicazione al portafoglio (gRPC)
+    # 2) Applica l'ordine al portafoglio via gRPC
     try:
         res = apply_on_portfolio(order)
     except DefinitivePortfolioError as exc:
         return reject(order, db, f"PORTFOLIO_RPC_{exc.code.name}")
     if res is None:
-        return order  # esito ambiguo: PENDING, ripetere con la stessa chiave
+        return order  # esito ambiguo/timeout -> resta PENDING
+
     if res.status == pb2.APPLIED:
         order.status, order.reason = "EXECUTED", None
     else:
@@ -236,6 +186,12 @@ def process(order: Order, db: Session) -> Order:
     return order
 
 
+def same_payload(order: Order, email: str, symbol: str, body: OrderCreate) -> bool:
+    return (order.user_email, order.symbol, order.side, order.quantity) == (
+        email, symbol, body.side, body.quantity
+    )
+
+
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
@@ -243,56 +199,51 @@ def health(db: Session = Depends(get_db)):
 
 
 @app.post("/orders", response_model=OrderOut, status_code=201)
-def create_order(body: OrderCreate, response: Response, db: Session = Depends(get_db),
-                 idempotency_key: uuid.UUID = Header(..., alias="Idempotency-Key")):
+def create_order(
+    body: OrderCreate,
+    response: Response,
+    db: Session = Depends(get_db),
+    idempotency_key: uuid.UUID = Header(..., alias="Idempotency-Key"),
+):
     key = str(idempotency_key)
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
 
+    # Inserisce l'ordine o recupera quello esistente (la PK risolve le richieste concorrenti).
+    created = False
     order = db.get(Order, key)
-    if order is not None:
-        if (order.user_email, order.symbol, order.side, order.quantity) != (
-                email, symbol, body.side, body.quantity):
-            raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
-        if order.status != "PENDING":
-            response.status_code = 200
-            return order  # replay: stesso esito, nessuna nuova applicazione
+    if order is None:
+        order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
+        db.add(order)
+        try:
+            db.commit()
+            created = True
+        except IntegrityError:
+            db.rollback()
 
-    operation_id = reserve_user_operation(email, body.side)
-    try:
-        created = False
-        if order is None:
-            order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
-            db.add(order)
-            try:
-                db.commit()  # la PK decide tra due richieste concorrenti con la stessa chiave
-                created = True
-            except IntegrityError:
-                db.rollback()
-                order = db.get(Order, key)
+    # Lock sulla riga dell'ordine per serializzare eventuali retry concorrenti con la stessa chiave.
+    order = db.execute(select(Order).where(Order.id == key).with_for_update()).scalar_one_or_none()
+    if order is None:
+        raise HTTPException(503, "Ordine non disponibile; riprovare")
+    if not same_payload(order, email, symbol, body):
+        raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
 
-        if not created:
-            if order is None:
-                raise HTTPException(503, "Ordine concorrente non disponibile; riprovare")
-            if (order.user_email, order.symbol, order.side, order.quantity) != (
-                    email, symbol, body.side, body.quantity):
-                raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
-            response.status_code = 200
-            if order.status != "PENDING":
-                return order
-
-        order = process(order, db)
-        if order.status == "PENDING":
-            response.status_code = 202  # esito non noto: riprovare con la stessa Idempotency-Key
+    if order.status != "PENDING":
+        response.status_code = 200
         return order
-    finally:
-        release_user_operation(email, operation_id)
+
+    order = process(order, db)
+    if order.status == "PENDING":
+        response.status_code = 202
+    elif not created:
+        response.status_code = 200
+    return order
 
 
 @app.delete("/orders/users/{email}", status_code=204)
 def delete_user_orders(email: EmailStr, db: Session = Depends(get_db)):
     db.execute(delete(Order).where(Order.user_email == email.strip().lower()))
     db.commit()
-    logger.info("Ordini eliminati per l'utente")
+    logger.info("Ordini eliminati per %s", email.strip().lower())
     return Response(status_code=204)
 
 
@@ -305,6 +256,6 @@ def get_order(order_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/orders", response_model=list[OrderOut])
-def list_orders(user_email: str, db: Session = Depends(get_db)):
+def list_orders(user_email: EmailStr, db: Session = Depends(get_db)):
     q = select(Order).where(Order.user_email == user_email.strip().lower()).order_by(Order.created_at.desc())
     return db.execute(q).scalars().all()

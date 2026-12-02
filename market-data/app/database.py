@@ -1,14 +1,20 @@
+import logging
 import os
+import time
+
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("La variabile d'ambiente DATABASE_URL deve essere impostata")
+logger = logging.getLogger(__name__)
 
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+DATABASE_URL = os.environ["DATABASE_URL"]
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
 
 
 def get_db():
@@ -17,3 +23,18 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def init_db(retries: int = 30):
+    """Attende il database e crea le tabelle."""
+    from . import models  # noqa: F401
+    for attempt in range(1, retries + 1):
+        try:
+            Base.metadata.create_all(engine)
+            logger.info("Database pronto, tabelle create/verificate")
+            return
+        except OperationalError as exc:
+            logger.warning("Database non pronto (tentativo %d/%d): %s", attempt, retries, type(exc).__name__)
+            if attempt == retries:
+                raise
+            time.sleep(2)

@@ -1,22 +1,40 @@
+import logging
 import os
-from collections.abc import AsyncIterator
+import time
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# Esempio: postgresql+psycopg://user:password@db-users:5432/users
-DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("La variabile d'ambiente DATABASE_URL deve essere impostata")
+logger = logging.getLogger(__name__)
 
-engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
-async_session = async_sessionmaker(engine, expire_on_commit=False)
+DATABASE_URL = os.environ["DATABASE_URL"]
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
 class Base(DeclarativeBase):
     pass
 
 
-async def get_db() -> AsyncIterator[AsyncSession]:
-    async with async_session() as session:
-        yield session
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def init_db(retries: int = 30):
+    """Attende il database e crea le tabelle."""
+    from . import models  # noqa: F401
+    for attempt in range(1, retries + 1):
+        try:
+            Base.metadata.create_all(engine)
+            logger.info("Database pronto, tabelle create/verificate")
+            return
+        except OperationalError as exc:
+            logger.warning("Database non pronto (tentativo %d/%d): %s", attempt, retries, type(exc).__name__)
+            if attempt == retries:
+                raise
+            time.sleep(2)

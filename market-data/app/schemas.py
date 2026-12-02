@@ -1,15 +1,16 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class WatchlistRequest(BaseModel):
-    user_email: str
-    symbol: str
+    user_email: EmailStr
+    symbol: str = Field(min_length=1, max_length=16)
 
 
 class OHLCVResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     symbol: str
     date: date
     open: float

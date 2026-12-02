@@ -1,38 +1,14 @@
 # Schema del database
 
-Il progetto usa quattro database PostgreSQL separati, uno per ciascun servizio. Il diagramma mostra tutte le nove tabelle; le linee indicano esclusivamente chiavi esterne realmente definite nel database.
+Il progetto usa quattro database PostgreSQL separati, uno per ciascun servizio. Il diagramma mostra tutte le sette tabelle; le linee indicano esclusivamente chiavi esterne realmente definite nel database.
 
-<!-- mermaid-checked: every attribute is `<type> <name> [<key>] ["<description>"]` with at most one of PK/FK/UK, no \n in descriptions, no {} in descriptions, every relationship label is double-quoted -->
 ```mermaid
 erDiagram
-    users ||--o{ user_operations : "registra"
     portfolios ||--o{ positions : "contiene"
 
     users {
         string email PK
         datetime created_at
-        string status
-    }
-
-    user_operations {
-        string operation_id PK
-        string user_email FK
-        string operation_type
-        datetime created_at
-    }
-
-    orders {
-        string id PK
-        string user_email
-        string symbol
-        string side
-        bigint quantity
-        string status
-        string reason
-        decimal price
-        date price_date
-        datetime created_at
-        datetime updated_at
     }
 
     watchlist {
@@ -72,15 +48,29 @@ erDiagram
         string status
         datetime processed_at
     }
+
+    orders {
+        string id PK
+        string user_email
+        string symbol
+        string side
+        bigint quantity
+        string status
+        string reason
+        decimal price
+        date price_date
+        datetime created_at
+        datetime updated_at
+    }
 ```
 
 ## Database per servizio
 
 | Servizio | Database | Tabelle |
 |---|---|---|
-| `users` | PostgreSQL | `users`, `user_operations` |
-| `market-data` | PostgreSQL | `watchlist`, `daily_prices` |
-| `portfolio` | PostgreSQL | `portfolios`, `positions`, `applied_orders` |
-| `orders` | PostgreSQL | `orders` |
+| `users` | PostgreSQL (`db-users`) | `users` |
+| `market-data` | PostgreSQL (`db-market-data`) | `watchlist`, `daily_prices` |
+| `portfolio` | PostgreSQL (`db-portfolio`) | `portfolios`, `positions`, `applied_orders` |
+| `orders` | PostgreSQL (`db-orders`) | `orders` |
 
-`watchlist` ha una chiave primaria composta da `user_email` e `symbol`; `daily_prices` da `symbol` e `date`; `positions` da `user_email` e `symbol`. I campi `user_email` negli altri servizi e `applied_orders.order_id` identificano riferimenti logici tra database distinti, non chiavi esterne.
+`watchlist` ha chiave primaria composta `(user_email, symbol)`; `daily_prices` ha chiave primaria composta `(symbol, date)`; `positions` ha chiave primaria composta `(user_email, symbol)`. I campi `user_email` negli altri servizi e `applied_orders.order_id` sono riferimenti logici tra database distinti, non chiavi esterne.

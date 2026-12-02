@@ -1,18 +1,18 @@
 """
-Microservizio portfolio.
+Microservizio portfolio (REST 8003, gRPC 50051).
 
-REST (porta 8003)
-  POST   /portfolios          Apre un portafoglio (capitale iniziale 10.000 USD) per un utente esistente
+REST:
+  POST   /portfolios          Apre un portafoglio (10.000 USD) per un utente esistente
   GET    /portfolios/{email}  Cash e quantita' per simbolo
-  POST   /portfolios/{email}/withdraw Preleva tutto il cash se non ci sono posizioni aperte
-  DELETE /portfolios/{email}  Elimina solo se saldo e posizioni sono a zero (409 altrimenti)
+  DELETE /portfolios/{email}  Elimina portafoglio, posizioni e storico applicazioni (idempotente)
   GET    /health
-gRPC (porta 50051, solo rete interna)
-  ApplyOrder                  Applica un ordine, idempotente sull'order_id
+gRPC:
+  ApplyOrder                  Applica un ordine, idempotente su order_id
 """
 import asyncio
 import logging
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -21,7 +21,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -30,16 +30,16 @@ from .database import get_db, init_db
 from .grpc_server import start_grpc
 from .models import AppliedOrder, Portfolio
 from .request_id import request_id_var, setup_logging
-from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
+from .schemas import PortfolioCreate, PortfolioOut
 
 setup_logging()
 logger = logging.getLogger("portfolio")
 
 USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
-INTERNAL_OPERATIONS_TOKEN = os.getenv("INTERNAL_OPERATIONS_TOKEN", "")
 INITIAL_CASH = Decimal(os.getenv("INITIAL_CASH", "10000"))
 GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
 @asynccontextmanager
@@ -76,54 +76,26 @@ app.add_exception_handler(OperationalError, db_unavailable)
 app.add_exception_handler(PoolTimeoutError, db_unavailable)
 
 
-def reserve_user_operation(email: str, operation_type: str) -> str:
-    operation_id = str(uuid.uuid4())
-    if not INTERNAL_OPERATIONS_TOKEN:
-        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato")
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    try:
-        r = httpx.post(
-            f"{USERS_SERVICE_URL}/users/{email}/operations/{operation_id}",
-            json={"operation_type": operation_type},
-            timeout=HTTP_TIMEOUT,
-            headers={
-                "X-Request-ID": operation_id,
-                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
-            },
-        )
-    except httpx.RequestError as exc:
-        logger.error("Prenotazione %s non riuscita (operation_id=%s): %s",
-                     operation_type, operation_id, type(exc).__name__)
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    if r.status_code not in (200, 201):
-        if r.status_code in (404, 409):
-            raise HTTPException(r.status_code, "Operazione non consentita per l'utente")
-        logger.error("Prenotazione %s operation_id=%s ha risposto %s",
-                     operation_type, operation_id, r.status_code)
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    return operation_id
-
-
-def release_user_operation(email: str, operation_id: str):
-    if not INTERNAL_OPERATIONS_TOKEN:
-        logger.error("INTERNAL_OPERATIONS_TOKEN non configurato (operation_id=%s)", operation_id)
-        raise HTTPException(503, "Prenotazione non rilasciata; riprovare la chiusura")
-    try:
-        r = httpx.delete(
-            f"{USERS_SERVICE_URL}/users/{email}/operations/{operation_id}",
-            timeout=HTTP_TIMEOUT,
-            headers={
-                "X-Request-ID": operation_id,
-                "X-Internal-Operations-Token": INTERNAL_OPERATIONS_TOKEN,
-            },
-        )
-    except httpx.RequestError as exc:
-        logger.error("Rilascio prenotazione non riuscito (operation_id=%s): %s",
-                     operation_id, type(exc).__name__)
-        raise HTTPException(503, "Prenotazione non rilasciata; riprovare la chiusura")
-    if r.status_code not in (204, 404):
-        logger.error("Rilascio prenotazione %s ha risposto %s", operation_id, r.status_code)
-        raise HTTPException(503, "Prenotazione non rilasciata; riprovare la chiusura")
+def verify_user_exists(email: str):
+    """GET idempotente su users con retry su errori di rete o 5xx."""
+    headers = {"X-Request-ID": request_id_var.get()}
+    delay = 0.3
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            r = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=HTTP_TIMEOUT, headers=headers)
+            if r.status_code == 200:
+                return
+            if r.status_code == 404:
+                raise HTTPException(404, "Utente non trovato")
+            if r.status_code < 500:
+                raise HTTPException(502, "Errore nella verifica utente")
+            logger.warning("users ha risposto %s (tentativo %d)", r.status_code, attempt)
+        except httpx.HTTPError as exc:
+            logger.warning("users non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(delay)
+            delay *= 2
+    raise HTTPException(503, "Servizio users temporaneamente non disponibile")
 
 
 @app.get("/health")
@@ -135,20 +107,18 @@ def health(db: Session = Depends(get_db)):
 @app.post("/portfolios", response_model=PortfolioOut, status_code=201)
 def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
-    operation_id = reserve_user_operation(email, "PORTFOLIO_CREATE")
+    verify_user_exists(email)
+
+    pf = Portfolio(user_email=email, cash=INITIAL_CASH)
+    db.add(pf)
     try:
-        pf = Portfolio(user_email=email, cash=INITIAL_CASH)
-        db.add(pf)
-        try:
-            db.commit()  # la PK decide tra due aperture concorrenti: ne vince una sola
-        except IntegrityError:
-            db.rollback()
-            raise HTTPException(409, "Portafoglio gia' esistente")
-        db.refresh(pf)
-        logger.info("Portafoglio aperto con %s USD", INITIAL_CASH)
-        return pf
-    finally:
-        release_user_operation(email, operation_id)
+        db.commit()  # la PK decide tra due aperture concorrenti: ne vince una sola
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Portafoglio gia' esistente")
+    db.refresh(pf)
+    logger.info("Portafoglio aperto con %s USD", INITIAL_CASH)
+    return pf
 
 
 @app.get("/portfolios/{email}", response_model=PortfolioOut)
@@ -159,48 +129,14 @@ def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
     return pf
 
 
-@app.post("/portfolios/{email}/withdraw", response_model=CashWithdrawalOut)
-def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
-    """Preleva tutto il cash solo dopo aver chiuso tutte le posizioni."""
-    normalized_email = email.strip().lower()
-    operation_id = reserve_user_operation(normalized_email, "CASH_WITHDRAW")
-    try:
-        pf = db.execute(
-            select(Portfolio)
-            .where(Portfolio.user_email == normalized_email)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if pf is None:
-            raise HTTPException(404, "Portafoglio non trovato")
-        if any(position.quantity != 0 for position in pf.positions):
-            raise HTTPException(409, "Chiudere tutte le posizioni prima di prelevare il cash")
-
-        withdrawn = pf.cash
-        pf.cash = Decimal("0")
-        db.commit()
-        logger.info("Prelevati %s USD dal portafoglio", withdrawn)
-        return CashWithdrawalOut(withdrawn=withdrawn)
-    finally:
-        release_user_operation(normalized_email, operation_id)
-
-
 @app.delete("/portfolios/{email}", status_code=204)
 def delete_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    """Elimina il portafoglio solo quando saldo e posizioni sono a zero."""
+    """Elimina in modo idempotente portafoglio, posizioni e ordini applicati dell'utente."""
     normalized_email = email.strip().lower()
-    pf = db.execute(
-        select(Portfolio)
-        .where(Portfolio.user_email == normalized_email)
-        .with_for_update()
-    ).scalar_one_or_none()
+    pf = db.get(Portfolio, normalized_email)
     if pf is not None:
-        if pf.cash != Decimal("0") or any(position.quantity != 0 for position in pf.positions):
-            raise HTTPException(
-                status_code=409,
-                detail="Portafoglio non vuoto: saldo e quantità delle azioni devono essere zero",
-            )
         db.delete(pf)
     db.execute(delete(AppliedOrder).where(AppliedOrder.user_email == normalized_email))
     db.commit()
-    logger.info("Portafoglio e ordini applicati eliminati")
+    logger.info("Portafoglio eliminato per %s", normalized_email)
     return Response(status_code=204)

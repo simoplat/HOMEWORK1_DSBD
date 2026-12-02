@@ -1,6 +1,6 @@
 fastapi[standard]==0.143.3
 uvicorn==0.54.0
 pydantic[email]==2.14.1
-sqlalchemy[asyncio]==2.1.9
+sqlalchemy==2.1.9
 psycopg[binary]>=3.3.6
 httpx==0.29.0

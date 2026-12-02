@@ -1,13 +1,10 @@
-FROM python:3.15-slim
+FROM python:3.12-slim
 
-# The directory where the next instructions and the service run
 WORKDIR /app
 
-# The list of packages, then the packages
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-# The code of the service
 COPY app/ app/
 
 EXPOSE 8001
