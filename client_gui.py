@@ -78,6 +78,7 @@ PAGE = """<!doctype html>
         <input id="symbol" value="AAPL" maxlength="16">
       </label>
       <button id="add-watchlist">Segui</button>
+      <button id="remove-watchlist" class="secondary">Rimuovi</button>
       <button id="get-watchlist" class="secondary">Watchlist</button>
       <button id="latest-price" class="secondary">Ultimo prezzo</button>
       <button id="history-price" class="secondary">Storico 30g</button>
@@ -176,6 +177,13 @@ PAGE = """<!doctype html>
         user_email: document.querySelector("#email").value.trim(),
         symbol: document.querySelector("#symbol").value.trim()
       });
+    document.querySelector("#remove-watchlist").onclick = () => {
+      if (!email() || !symbol()) {
+        showResult("DELETE /market/watchlist -> ERRORE INPUT", "Inserisci email e simbolo");
+        return;
+      }
+      callApi("DELETE", `market/watchlist/${email()}/${symbol()}`);
+    };
     document.querySelector("#get-watchlist").onclick = () => callApi("GET", `market/watchlist/${email()}`);
     document.querySelector("#latest-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/latest`);

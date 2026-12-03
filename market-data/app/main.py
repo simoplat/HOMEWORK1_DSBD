@@ -1,7 +1,7 @@
 """
 Microservizio market-data (porta 8002).
 
-POST   /watchlist                  Aggiunge un simbolo alla watchlist (scarica 1mo di storico se nuovo)
+POST   /watchlist                  Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; scarica 1mo di storico se nuovo)
 GET    /watchlist/{email}          Restituisce i simboli seguiti dall'utente
 DELETE /watchlist/{email}/{symbol} Rimuove un simbolo dalla watchlist dell'utente
 DELETE /watchlist/{email}          Elimina l'intera watchlist dell'utente (idempotente)
@@ -22,6 +22,7 @@ import httpx
 import yfinance as yf
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import EmailStr
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -185,8 +186,12 @@ def health(db: Session = Depends(get_db)):
     return {"status": "ok"}
 
 
-@app.post("/watchlist", status_code=status.HTTP_201_CREATED)
-def add_to_watchlist(item: WatchlistRequest, db: Session = Depends(get_db)):
+@app.post(
+    "/watchlist",
+    status_code=status.HTTP_201_CREATED,
+    responses={status.HTTP_200_OK: {"description": "Simbolo gia' presente nella watchlist"}},
+)
+def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = Depends(get_db)):
     email = item.user_email.lower().strip()
     sym = item.symbol.upper().strip()
 
@@ -203,9 +208,17 @@ def add_to_watchlist(item: WatchlistRequest, db: Session = Depends(get_db)):
         if collection.status == "NO_DATA":
             raise HTTPException(status_code=400, detail=f"Nessuno storico disponibile per '{sym}'")
 
-    stmt = pg_insert(WatchlistItem).values(user_email=email, symbol=sym).on_conflict_do_nothing()
-    db.execute(stmt)
+    stmt = (
+        pg_insert(WatchlistItem)
+        .values(user_email=email, symbol=sym)
+        .on_conflict_do_nothing()
+        .returning(WatchlistItem.symbol)
+    )
+    inserted = db.execute(stmt).scalar_one_or_none() is not None
     db.commit()
+    if not inserted:
+        response.status_code = status.HTTP_200_OK
+        return {"user_email": email, "symbol": sym, "status": "already_following"}
     return {"user_email": email, "symbol": sym, "status": "added"}
 
 
