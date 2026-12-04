@@ -240,12 +240,14 @@ def create_order(
         raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
 
     if order.status != "PENDING":
-        response.status_code = 200
+        response.status_code = 422 if order.reason == "REJECTED_INSUFFICIENT_SHARES" else 200
         return order
 
     order = process(order, db)
     if order.status == "PENDING":
         response.status_code = 202
+    elif order.reason == "REJECTED_INSUFFICIENT_SHARES":
+        response.status_code = 422
     elif not created:
         response.status_code = 200
     return order

@@ -32,6 +32,9 @@ PAGE = """<!doctype html>
     .panel { margin: 12px 0; padding: 16px; border: 1px solid #dfe3e8; border-radius: 8px; background: #fff; }
     h2 { margin: 0 0 12px; font-size: 1rem; }
     .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; }
+    .order-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 9px; }
+    .order-row + .order-row { margin-top: 9px; }
+    .order-title { align-self: center; padding-bottom: 8px; color: #344054; }
     label { display: grid; gap: 4px; color: #475467; font-size: .82rem; }
     input, select, button { min-height: 36px; border: 1px solid #cbd2da; border-radius: 5px; padding: 7px 9px; font: inherit; }
     input, select { background: #fff; }
@@ -49,6 +52,10 @@ PAGE = """<!doctype html>
       .panel { padding: 12px; }
       .controls > * { flex: 1 1 140px; }
       .controls button { flex-grow: 0; }
+      .order-row { grid-template-columns: 1fr 1fr; }
+      .order-title { grid-column: 1 / -1; padding-bottom: 0; }
+      .order-row label { min-width: 0; }
+      .order-row button { width: 100%; }
     }
   </style>
 </head>
@@ -92,18 +99,35 @@ PAGE = """<!doctype html>
 
   <section class="panel">
     <h2>Ordini</h2>
-    <div class="controls">
-      <label>Lato
-        <select id="side"><option>BUY</option><option>SELL</option></select>
+    <div class="order-row">
+      <label>Simbolo
+        <input id="buy-symbol" value="AAPL" maxlength="16" placeholder="Es. MSFT">
       </label>
       <label>Quantita'
-        <input id="qty" type="number" value="2" min="1" step="1">
+        <input id="buy-qty" type="number" value="2" min="1" step="1">
       </label>
       <label>Idempotency-Key
-        <input id="idem-key" class="key" spellcheck="false">
+        <input id="buy-key" class="key" spellcheck="false">
       </label>
-      <button id="new-key" class="secondary">Nuova key</button>
-      <button id="send-order">Invia ordine</button>
+      <button id="new-buy-key" class="secondary">Nuova key</button>
+      <button id="send-buy-order">Compra</button>
+    </div>
+    <div class="order-row">
+      <label>Simbolo
+        <select id="sell-symbol">
+          <option value="">Apri il portafoglio per caricare i titoli</option>
+        </select>
+      </label>
+      <label>Quantita'
+        <input id="sell-qty" type="number" value="1" min="1" step="1">
+      </label>
+      <label>Idempotency-Key
+        <input id="sell-key" class="key" spellcheck="false">
+      </label>
+      <button id="new-sell-key" class="secondary">Nuova key</button>
+      <button id="send-sell-order">Vendi</button>
+    </div>
+    <div class="controls" style="margin-top: 9px;">
       <button id="list-orders" class="secondary">Ordini utente</button>
     </div>
   </section>
@@ -120,10 +144,11 @@ PAGE = """<!doctype html>
     const output = document.querySelector("#output");
     const email = () => encodeURIComponent(document.querySelector("#email").value.trim().toLowerCase());
     const symbol = () => encodeURIComponent(document.querySelector("#symbol").value.trim().toUpperCase());
-    const keyInput = document.querySelector("#idem-key");
+    const buyKeyInput = document.querySelector("#buy-key");
+    const sellKeyInput = document.querySelector("#sell-key");
 
-    function newKey() {
-      keyInput.value = crypto.randomUUID();
+    function newKey(input) {
+      input.value = crypto.randomUUID();
     }
 
     function showResult(title, body) {
@@ -192,26 +217,94 @@ PAGE = """<!doctype html>
     document.querySelector("#avg-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/average?days=${encodeURIComponent(document.querySelector("#days").value.trim())}`);
     document.querySelector("#collect").onclick = () => callApi("POST", "market/collect");
-    document.querySelector("#new-key").onclick = newKey;
-    document.querySelector("#send-order").onclick = () => {
-      const quantity = Number(document.querySelector("#qty").value);
+
+    function validateQuantity(quantityValue) {
+      const quantity = Number(quantityValue);
       if (!Number.isInteger(quantity) || quantity <= 0) {
         showResult("POST /orders -> ERRORE INPUT", "La quantita' deve essere un intero positivo");
+        return null;
+      }
+      return quantity;
+    }
+
+    document.querySelector("#new-buy-key").onclick = () => newKey(buyKeyInput);
+    document.querySelector("#send-buy-order").onclick = () => {
+      const orderSymbol = document.querySelector("#buy-symbol").value.trim().toUpperCase();
+      const quantity = validateQuantity(document.querySelector("#buy-qty").value);
+      if (!orderSymbol) {
+        showResult("POST /orders -> ERRORE INPUT", "Inserisci il simbolo da acquistare");
         return;
       }
+      if (quantity === null) return;
       callApi("POST", "orders/orders", {
         user_email: document.querySelector("#email").value.trim(),
-        symbol: document.querySelector("#symbol").value.trim(),
-        side: document.querySelector("#side").value,
+        symbol: orderSymbol,
+        side: "BUY",
         quantity
-      }, { "Idempotency-Key": keyInput.value.trim() });
+      }, { "Idempotency-Key": buyKeyInput.value.trim() });
     };
+
+    document.querySelector("#new-sell-key").onclick = () => newKey(sellKeyInput);
+    document.querySelector("#send-sell-order").onclick = () => {
+      const orderSymbol = document.querySelector("#sell-symbol").value;
+      const quantity = validateQuantity(document.querySelector("#sell-qty").value);
+      if (!orderSymbol) {
+        showResult("POST /orders -> ERRORE INPUT", "Seleziona un simbolo posseduto");
+        return;
+      }
+      if (quantity === null) return;
+      callApi("POST", "orders/orders", {
+        user_email: document.querySelector("#email").value.trim(),
+        symbol: orderSymbol,
+        side: "SELL",
+        quantity
+      }, { "Idempotency-Key": sellKeyInput.value.trim() });
+    };
+
     document.querySelector("#list-orders").onclick = () =>
       callApi("GET", `orders/orders?user_email=${email()}`);
     document.querySelector("#clear-output").onclick = () => {
       output.replaceChildren();
     };
-    newKey();
+
+    const sellSymbolSelect = document.querySelector("#sell-symbol");
+    async function updateSellSymbolOptions() {
+      sellSymbolSelect.replaceChildren();
+      const emptyOption = document.createElement("option");
+      emptyOption.value = "";
+      emptyOption.textContent = "Nessuna azione posseduta";
+      sellSymbolSelect.append(emptyOption);
+
+      const response = await fetch(`/api/portfolio/portfolios/${email()}`);
+      if (!response.ok) return;
+
+      const portfolio = await response.json();
+      const positions = (portfolio.positions || [])
+        .filter(position => Number(position.quantity) > 0)
+        .sort((a, b) => a.symbol.localeCompare(b.symbol));
+
+      sellSymbolSelect.replaceChildren();
+      if (positions.length === 0) {
+        sellSymbolSelect.append(emptyOption);
+        return;
+      }
+
+      for (const position of positions) {
+        const option = document.createElement("option");
+        option.value = position.symbol;
+        option.textContent = `${position.symbol} (${position.quantity} possedute)`;
+        sellSymbolSelect.append(option);
+      }
+    }
+
+    newKey(buyKeyInput);
+    newKey(sellKeyInput);
+    updateSellSymbolOptions();
+    document.querySelector("#email").addEventListener("input", updateSellSymbolOptions);
+    document.querySelector("#open-portfolio").addEventListener("click", updateSellSymbolOptions);
+    document.querySelector("#get-portfolio").addEventListener("click", updateSellSymbolOptions);
+    document.querySelector("#send-buy-order").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 1000));
+    document.querySelector("#send-sell-order").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 1000));
   </script>
 </body>
 </html>
