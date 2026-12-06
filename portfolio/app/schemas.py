@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 
 
 class PortfolioCreate(BaseModel):
@@ -18,6 +18,11 @@ class PortfolioOut(BaseModel):
     user_email: str
     cash: Decimal
     positions: list[PositionOut]
+
+    @field_validator("positions")
+    @classmethod
+    def exclude_empty_positions(cls, positions: list[PositionOut]) -> list[PositionOut]:
+        return [position for position in positions if position.quantity > 0]
 
 
 class CashWithdrawalOut(BaseModel):
