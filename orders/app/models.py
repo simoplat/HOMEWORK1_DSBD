@@ -14,7 +14,8 @@ def utcnow():
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)  # = Idempotency-Key
-    user_email: Mapped[str] = mapped_column(String(255), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    user_email: Mapped[str] = mapped_column(String(320), index=True, nullable=False)
     symbol: Mapped[str] = mapped_column(String(16))
     side: Mapped[str] = mapped_column(String(8))                    # BUY | SELL
     quantity: Mapped[int] = mapped_column(BigInteger)

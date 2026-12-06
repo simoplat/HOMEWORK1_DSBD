@@ -2,10 +2,10 @@
 Microservizio portfolio (REST 8003, gRPC 50051).
 
 REST:
-  POST   /portfolios                  Apre un portafoglio (10.000 USD) per un utente esistente
+  POST   /portfolios                  Apre un portafoglio (10.000 USD) per un utente ACTIVE
   GET    /portfolios/{email}          Cash e quantita' per simbolo
   POST   /portfolios/{email}/withdraw Preleva tutto il cash se non ci sono azioni in portafoglio
-  DELETE /portfolios/{email}          Elimina solo se saldo e posizioni sono a zero (409 altrimenti)
+  DELETE /portfolios/by-id/{user_id}  Elimina solo se saldo e posizioni sono a zero (409 altrimenti, marcando CLOSING)
   GET    /health
 gRPC:
   ApplyOrder                          Applica un ordine, idempotente su order_id
@@ -13,16 +13,14 @@ gRPC:
 import asyncio
 import logging
 import os
-import time
 import uuid
 from contextlib import asynccontextmanager
 from decimal import Decimal
 
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -32,15 +30,13 @@ from .grpc_server import start_grpc
 from .models import AppliedOrder, Portfolio
 from .request_id import request_id_var, setup_logging
 from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
+from .users_client import UsersServiceUnavailable, fetch_user_by_id, resolve_user
 
 setup_logging()
 logger = logging.getLogger("portfolio")
 
-USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
 INITIAL_CASH = Decimal(os.getenv("INITIAL_CASH", "10000"))
 GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
-HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
-MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
 @asynccontextmanager
@@ -77,28 +73,6 @@ app.add_exception_handler(OperationalError, db_unavailable)
 app.add_exception_handler(PoolTimeoutError, db_unavailable)
 
 
-def verify_user_exists(email: str):
-    """GET idempotente su users con retry su errori di rete o 5xx."""
-    headers = {"X-Request-ID": request_id_var.get()}
-    delay = 0.3
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            r = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=HTTP_TIMEOUT, headers=headers)
-            if r.status_code == 200:
-                return
-            if r.status_code == 404:
-                raise HTTPException(404, "Utente non trovato")
-            if r.status_code < 500:
-                raise HTTPException(502, "Errore nella verifica utente")
-            logger.warning("users ha risposto %s (tentativo %d)", r.status_code, attempt)
-        except httpx.HTTPError as exc:
-            logger.warning("users non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
-        if attempt < MAX_ATTEMPTS:
-            time.sleep(delay)
-            delay *= 2
-    raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-
-
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
@@ -108,23 +82,53 @@ def health(db: Session = Depends(get_db)):
 @app.post("/portfolios", response_model=PortfolioOut, status_code=201)
 def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
-    verify_user_exists(email)
+    user = resolve_user(email)
+    if user["status"] != "ACTIVE":
+        raise HTTPException(409, "Account in fase di cancellazione: impossibile aprire un portafoglio")
 
-    pf = Portfolio(user_email=email, cash=INITIAL_CASH)
+    user_id = user["id"]
+    pf = Portfolio(user_id=user_id, user_email=email, status="ACTIVE", cash=INITIAL_CASH)
     db.add(pf)
     try:
-        db.commit()  # la PK decide tra due aperture concorrenti: ne vince una sola
+        db.commit()  # la PK su user_id decide tra due aperture concorrenti: ne vince una sola
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "Portafoglio gia' esistente")
+
+    # Doppia verifica anti-TOCTOU: se l'utente ha avviato la cancellazione durante il commit,
+    # elimina subito l'eventuale portafoglio appena creato (se nessun ordine e' stato applicato).
+    try:
+        latest = fetch_user_by_id(user_id)
+    except UsersServiceUnavailable as exc:
+        _cleanup_untouched_portfolio(db, user_id)
+        raise HTTPException(503, str(exc)) from exc
+
+    if latest is None or latest.get("status") != "ACTIVE":
+        _cleanup_untouched_portfolio(db, user_id)
+        raise HTTPException(409, "Account in fase di cancellazione: impossibile aprire un portafoglio")
+
     db.refresh(pf)
-    logger.info("Portafoglio aperto con %s USD", INITIAL_CASH)
+    logger.info("Portafoglio aperto per user_id=%s (%s) con %s USD", user_id, email, INITIAL_CASH)
     return pf
+
+
+def _cleanup_untouched_portfolio(db: Session, user_id: str) -> None:
+    pf = db.execute(select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()).scalar_one_or_none()
+    if pf is None:
+        db.commit()
+        return
+    applied_count = db.execute(
+        select(func.count()).select_from(AppliedOrder).where(AppliedOrder.user_id == user_id)
+    ).scalar()
+    if applied_count == 0 and pf.cash == INITIAL_CASH and not pf.positions:
+        db.delete(pf)
+    db.commit()
 
 
 @app.get("/portfolios/{email}", response_model=PortfolioOut)
 def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    pf = db.get(Portfolio, email.strip().lower())
+    user = resolve_user(email.strip().lower())
+    pf = db.get(Portfolio, user["id"])
     if pf is None:
         raise HTTPException(404, "Portafoglio non trovato")
     return pf
@@ -132,10 +136,12 @@ def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
 
 @app.post("/portfolios/{email}/withdraw", response_model=CashWithdrawalOut)
 def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
-    """Simula il ritiro di tutto il cash: consentito solo senza azioni in portafoglio."""
+    """Simula il ritiro di tutto il cash: consentito in ACTIVE o DELETING solo senza azioni."""
     normalized_email = email.strip().lower()
+    user = resolve_user(normalized_email)
+    user_id = user["id"]
     pf = db.execute(
-        select(Portfolio).where(Portfolio.user_email == normalized_email).with_for_update()
+        select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()
     ).scalar_one_or_none()
     if pf is None:
         raise HTTPException(404, "Portafoglio non trovato")
@@ -145,25 +151,32 @@ def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
     withdrawn = pf.cash
     pf.cash = Decimal("0")
     db.commit()
-    logger.info("Ritirati %s USD dal portafoglio di %s", withdrawn, normalized_email)
+    logger.info("Ritirati %s USD dal portafoglio di user_id=%s (%s)", withdrawn, user_id, normalized_email)
     return CashWithdrawalOut(withdrawn=withdrawn)
 
 
-@app.delete("/portfolios/{email}", status_code=204)
-def delete_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    """Elimina il portafoglio solo se saldo e posizioni sono a zero (409 altrimenti)."""
-    normalized_email = email.strip().lower()
+@app.delete("/portfolios/by-id/{user_id}", status_code=204)
+def delete_portfolio_by_id(user_id: str, db: Session = Depends(get_db)):
+    """
+    Elimina il portafoglio solo se saldo e posizioni sono a zero.
+    In caso contrario marca il portafoglio come CLOSING (bloccando nuovi BUY in gRPC) e risponde 409.
+    """
     pf = db.execute(
-        select(Portfolio).where(Portfolio.user_email == normalized_email).with_for_update()
+        select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()
     ).scalar_one_or_none()
     if pf is not None:
         if pf.cash != Decimal("0") or any(position.quantity != 0 for position in pf.positions):
+            if pf.status != "CLOSING":
+                pf.status = "CLOSING"
+                db.commit()
+            else:
+                db.commit()
             raise HTTPException(
                 status_code=409,
                 detail="Portafoglio non vuoto: saldo e quantita' delle azioni devono essere zero",
             )
         db.delete(pf)
-    db.execute(delete(AppliedOrder).where(AppliedOrder.user_email == normalized_email))
+    db.execute(delete(AppliedOrder).where(AppliedOrder.user_id == user_id))
     db.commit()
-    logger.info("Portafoglio eliminato per %s", normalized_email)
+    logger.info("Portafoglio eliminato per user_id=%s", user_id)
     return Response(status_code=204)

@@ -301,8 +301,11 @@ PAGE = """<!doctype html>
     newKey(sellKeyInput);
     updateSellSymbolOptions();
     document.querySelector("#email").addEventListener("input", updateSellSymbolOptions);
-    document.querySelector("#open-portfolio").addEventListener("click", updateSellSymbolOptions);
+    document.querySelector("#create-user").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
+    document.querySelector("#delete-user").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
+    document.querySelector("#open-portfolio").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
     document.querySelector("#get-portfolio").addEventListener("click", updateSellSymbolOptions);
+    document.querySelector("#withdraw-cash").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
     document.querySelector("#send-buy-order").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 1000));
     document.querySelector("#send-sell-order").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 1000));
   </script>

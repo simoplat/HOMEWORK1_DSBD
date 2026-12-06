@@ -8,9 +8,9 @@ from .database import Base
 
 class WatchlistItem(Base):
     __tablename__ = "watchlist"
-    user_email: Mapped[str] = mapped_column(String(320), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     symbol: Mapped[str] = mapped_column(String(16), nullable=False)
-    __table_args__ = (PrimaryKeyConstraint("user_email", "symbol"),)
+    __table_args__ = (PrimaryKeyConstraint("user_id", "symbol"),)
 
 
 class DailyPrice(Base):

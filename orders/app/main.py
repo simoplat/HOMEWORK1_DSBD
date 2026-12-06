@@ -1,12 +1,13 @@
 """
 Microservizio orders (porta 8004).
 
-POST   /orders                Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
-                              201 nuovo | 200 replay | 202 PENDING (riprovare con stessa chiave)
-                              409 chiave riusata con payload diverso | 422 payload o chiave non validi
-GET    /orders/{id}           Un ordine
-GET    /orders?user_email=    Ordini di un utente
-DELETE /orders/users/{email}  Elimina gli ordini di un utente (usato alla cancellazione utente)
+POST   /orders                  Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
+                                201 nuovo | 200 replay | 202 PENDING (riprovare con stessa chiave)
+                                409 chiave riusata con payload diverso / acquisto in DELETING
+                                422 payload/chiave non validi o fondi/azioni insufficienti
+GET    /orders/{id}             Un ordine
+GET    /orders?user_email=      Ordini dell'account attivo/in cancellazione dell'utente
+DELETE /orders/by-user/{user_id} Elimina gli ordini di un user_id (usato alla cancellazione utente)
 GET    /health
 """
 import asyncio
@@ -117,7 +118,7 @@ def http_get(url: str):
     return None
 
 
-def verify_user_exists(email: str):
+def resolve_user(email: str) -> dict:
     r = http_get(f"{USERS_URL}/users/{email}")
     if r is None:
         raise HTTPException(503, "Servizio users temporaneamente non disponibile")
@@ -125,13 +126,25 @@ def verify_user_exists(email: str):
         raise HTTPException(404, "Utente non trovato")
     if r.status_code != 200:
         raise HTTPException(502, "Errore nella verifica utente")
+    return r.json()
+
+
+def get_user_by_id(user_id: str) -> dict | None:
+    r = http_get(f"{USERS_URL}/users/by-id/{user_id}")
+    if r is None:
+        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
+    if r.status_code == 404:
+        return None
+    if r.status_code != 200:
+        raise HTTPException(502, "Errore nella verifica utente")
+    return r.json()
 
 
 def apply_on_portfolio(order: Order):
     """ApplyOrder e' idempotente su order_id: il retry e' sicuro anche dopo DEADLINE_EXCEEDED."""
     req = pb2.ApplyOrderRequest(
         order_id=order.id,
-        user_email=order.user_email,
+        user_id=order.user_id,
         symbol=order.symbol,
         side=pb2.Side.Value(order.side),
         quantity=order.quantity,
@@ -188,6 +201,18 @@ def process(order: Order, db: Session) -> Order:
     if res is None:
         return order  # esito ambiguo/timeout -> resta PENDING
 
+    if res.status == pb2.PORTFOLIO_NOT_FOUND:
+        # Se il portafoglio non esiste perche' l'account e' gia' in chiusura finale o DELETED,
+        # rimuove l'ordine non eseguito per non lasciare record orfani in db-orders.
+        try:
+            u = get_user_by_id(order.user_id)
+        except HTTPException:
+            u = None
+        if u is not None and (u.get("status") == "DELETED" or u.get("portfolio_deleted")):
+            db.delete(order)
+            db.commit()
+            raise HTTPException(409, "Account eliminato o in chiusura finale")
+
     if res.status == pb2.APPLIED:
         order.status, order.reason = "EXECUTED", None
     else:
@@ -201,6 +226,16 @@ def same_payload(order: Order, email: str, symbol: str, body: OrderCreate) -> bo
     return (order.user_email, order.symbol, order.side, order.quantity) == (
         email, symbol, body.side, body.quantity
     )
+
+
+def _status_code_for_order(order: Order, created: bool) -> int:
+    if order.status == "PENDING":
+        return 202
+    if order.reason in ("REJECTED_INSUFFICIENT_CASH", "REJECTED_INSUFFICIENT_SHARES"):
+        return 422
+    if order.reason in ("USER_DELETING", "REJECTED_USER_DELETING"):
+        return 409
+    return 201 if created else 200
 
 
 @app.get("/health")
@@ -223,8 +258,19 @@ def create_order(
     created = False
     order = db.get(Order, key)
     if order is None:
-        verify_user_exists(email)
-        order = Order(id=key, user_email=email, symbol=symbol, side=body.side, quantity=body.quantity)
+        user = resolve_user(email)
+        if body.side == "BUY" and user["status"] != "ACTIVE":
+            raise HTTPException(409, "Account in fase di cancellazione: acquisti non consentiti")
+        if body.side == "SELL" and user.get("portfolio_deleted"):
+            raise HTTPException(409, "Account in chiusura finale: portafoglio gia' eliminato")
+        order = Order(
+            id=key,
+            user_id=user["id"],
+            user_email=email,
+            symbol=symbol,
+            side=body.side,
+            quantity=body.quantity,
+        )
         db.add(order)
         try:
             db.commit()
@@ -240,26 +286,31 @@ def create_order(
         raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
 
     if order.status != "PENDING":
-        insufficient_funds = order.reason == "REJECTED_INSUFFICIENT_CASH"
-        insufficient_shares = order.reason == "REJECTED_INSUFFICIENT_SHARES"
-        response.status_code = 422 if insufficient_funds or insufficient_shares else 200
+        response.status_code = _status_code_for_order(order, created=False)
         return order
 
+    # Su retry di un ordine rimasto PENDING, riverifica lo stato attuale dell'utente per ID.
+    if not created:
+        latest_user = get_user_by_id(order.user_id)
+        if latest_user is None or latest_user.get("status") == "DELETED" or latest_user.get("portfolio_deleted"):
+            db.delete(order)
+            db.commit()
+            raise HTTPException(409, "Account eliminato o in chiusura finale")
+        if order.side == "BUY" and latest_user.get("status") != "ACTIVE":
+            order = reject(order, db, "USER_DELETING")
+            response.status_code = 409
+            return order
+
     order = process(order, db)
-    if order.status == "PENDING":
-        response.status_code = 202
-    elif order.reason in ("REJECTED_INSUFFICIENT_CASH", "REJECTED_INSUFFICIENT_SHARES"):
-        response.status_code = 422
-    elif not created:
-        response.status_code = 200
+    response.status_code = _status_code_for_order(order, created=created)
     return order
 
 
-@app.delete("/orders/users/{email}", status_code=204)
-def delete_user_orders(email: EmailStr, db: Session = Depends(get_db)):
-    db.execute(delete(Order).where(Order.user_email == email.strip().lower()))
+@app.delete("/orders/by-user/{user_id}", status_code=204)
+def delete_user_orders(user_id: str, db: Session = Depends(get_db)):
+    db.execute(delete(Order).where(Order.user_id == user_id))
     db.commit()
-    logger.info("Ordini eliminati per %s", email.strip().lower())
+    logger.info("Ordini eliminati per user_id=%s", user_id)
     return Response(status_code=204)
 
 
@@ -274,6 +325,6 @@ def get_order(order_id: str, db: Session = Depends(get_db)):
 @app.get("/orders", response_model=list[OrderOut])
 def list_orders(user_email: EmailStr, db: Session = Depends(get_db)):
     email = user_email.strip().lower()
-    verify_user_exists(email)
-    q = select(Order).where(Order.user_email == email).order_by(Order.created_at.desc())
+    user = resolve_user(email)
+    q = select(Order).where(Order.user_id == user["id"]).order_by(Order.created_at.desc())
     return db.execute(q).scalars().all()

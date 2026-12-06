@@ -15,6 +15,7 @@ class OrderCreate(BaseModel):
 class OrderOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
+    user_id: str
     user_email: str
     symbol: str
     side: str

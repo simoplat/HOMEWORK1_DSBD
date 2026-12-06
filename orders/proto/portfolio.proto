@@ -14,11 +14,12 @@ enum Status {
   REJECTED_INSUFFICIENT_CASH = 2;
   REJECTED_INSUFFICIENT_SHARES = 3;
   PORTFOLIO_NOT_FOUND = 4;
+  REJECTED_USER_DELETING = 5;
 }
 
 message ApplyOrderRequest {
   string order_id = 1;    // UUID, chiave di idempotenza
-  string user_email = 2;
+  string user_id = 2;     // ID univoco dell'utente (UUID)
   string symbol = 3;
   Side side = 4;
   int64 quantity = 5;     // azioni intere

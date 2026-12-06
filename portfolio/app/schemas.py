@@ -15,7 +15,9 @@ class PositionOut(BaseModel):
 
 class PortfolioOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    user_id: str
     user_email: str
+    status: str
     cash: Decimal
     positions: list[PositionOut]
 

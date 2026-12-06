@@ -1,10 +1,10 @@
 """
 Microservizio market-data (porta 8002).
 
-POST   /watchlist                  Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; scarica 1mo di storico se nuovo)
-GET    /watchlist/{email}          Restituisce i simboli seguiti dall'utente
+POST   /watchlist                  Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; solo utenti ACTIVE)
+GET    /watchlist/{email}          Restituisce i simboli seguiti dall'account corrente dell'utente
+DELETE /watchlist/by-id/{user_id}  Elimina l'intera watchlist di un user_id (idempotente, uso interno)
 DELETE /watchlist/{email}/{symbol} Rimuove un simbolo dalla watchlist dell'utente
-DELETE /watchlist/{email}          Elimina l'intera watchlist dell'utente (idempotente)
 GET    /prices/{symbol}/latest     Ultima chiusura OHLCV + data
 GET    /prices/{symbol}/history    Storico recente (default 30 giorni)
 GET    /prices/{symbol}/average    Media delle chiusure degli ultimi N giorni
@@ -14,6 +14,7 @@ GET    /health
 import asyncio
 import logging
 import os
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -158,19 +159,28 @@ app.add_exception_handler(OperationalError, db_unavailable)
 app.add_exception_handler(PoolTimeoutError, db_unavailable)
 
 
-def verify_user_exists(email: str):
+_symbol_locks_guard = threading.Lock()
+_symbol_locks: dict[str, threading.Lock] = {}
+
+
+def _get_symbol_lock(sym: str) -> threading.Lock:
+    with _symbol_locks_guard:
+        lock = _symbol_locks.get(sym)
+        if lock is None:
+            lock = threading.Lock()
+            _symbol_locks[sym] = lock
+        return lock
+
+
+def _get_users(path: str) -> httpx.Response:
     """GET idempotente su users con retry su errori di rete o 5xx."""
     headers = {"X-Request-ID": request_id_var.get()}
     delay = 0.3
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            resp = httpx.get(f"{USERS_SERVICE_URL}/users/{email}", timeout=HTTP_TIMEOUT, headers=headers)
-            if resp.status_code == 200:
-                return
-            if resp.status_code == 404:
-                raise HTTPException(status_code=404, detail="Utente non trovato")
+            resp = httpx.get(f"{USERS_SERVICE_URL}{path}", timeout=HTTP_TIMEOUT, headers=headers)
             if resp.status_code < 500:
-                raise HTTPException(status_code=502, detail="Errore nella verifica utente")
+                return resp
             logger.warning("users ha risposto %s (tentativo %d)", resp.status_code, attempt)
         except httpx.HTTPError as exc:
             logger.warning("users non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
@@ -178,6 +188,24 @@ def verify_user_exists(email: str):
             time.sleep(delay)
             delay *= 2
     raise HTTPException(status_code=503, detail="Servizio users temporaneamente non disponibile")
+
+
+def resolve_user(email: str) -> dict:
+    resp = _get_users(f"/users/{email}")
+    if resp.status_code == 200:
+        return resp.json()
+    if resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="Utente non trovato")
+    raise HTTPException(status_code=502, detail="Errore nella verifica utente")
+
+
+def get_user_by_id(user_id: str) -> dict | None:
+    resp = _get_users(f"/users/by-id/{user_id}")
+    if resp.status_code == 200:
+        return resp.json()
+    if resp.status_code == 404:
+        return None
+    raise HTTPException(status_code=502, detail="Errore nella verifica utente")
 
 
 @app.get("/health")
@@ -195,61 +223,96 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
     email = item.user_email.lower().strip()
     sym = item.symbol.upper().strip()
 
-    verify_user_exists(email)
+    user = resolve_user(email)
+    if user["status"] != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail="Account in fase di cancellazione: impossibile modificare la watchlist",
+        )
+    user_id = user["id"]
 
     existing_count = db.execute(
         select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
     ).scalar()
 
     if existing_count == 0:
-        collection = fetch_and_store_prices(sym, period="1mo")
-        if collection.status == "PROVIDER_ERROR":
-            raise HTTPException(status_code=503, detail="Provider prezzi temporaneamente non disponibile")
-        if collection.status == "NO_DATA":
-            raise HTTPException(status_code=400, detail=f"Nessuno storico disponibile per '{sym}'")
+        with _get_symbol_lock(sym):
+            existing_count = db.execute(
+                select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
+            ).scalar()
+            if existing_count == 0:
+                collection = fetch_and_store_prices(sym, period="1mo")
+                if collection.status == "PROVIDER_ERROR":
+                    raise HTTPException(status_code=503, detail="Provider prezzi temporaneamente non disponibile")
+                if collection.status == "NO_DATA":
+                    raise HTTPException(status_code=400, detail=f"Nessuno storico disponibile per '{sym}'")
 
     stmt = (
         pg_insert(WatchlistItem)
-        .values(user_email=email, symbol=sym)
+        .values(user_id=user_id, symbol=sym)
         .on_conflict_do_nothing()
         .returning(WatchlistItem.symbol)
     )
     inserted = db.execute(stmt).scalar_one_or_none() is not None
     db.commit()
+
+    # Verifica post-commit anti-TOCTOU (la chiamata yfinance puo' aver impiegato secondi).
+    try:
+        latest_user = get_user_by_id(user_id)
+    except HTTPException:
+        if inserted:
+            db.execute(
+                delete(WatchlistItem).where(WatchlistItem.user_id == user_id, WatchlistItem.symbol == sym)
+            )
+            db.commit()
+        raise
+
+    if latest_user is None or latest_user.get("status") != "ACTIVE":
+        if inserted:
+            db.execute(
+                delete(WatchlistItem).where(WatchlistItem.user_id == user_id, WatchlistItem.symbol == sym)
+            )
+            db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="Account in fase di cancellazione: impossibile aggiungere alla watchlist",
+        )
+
     if not inserted:
         response.status_code = status.HTTP_200_OK
-        return {"user_email": email, "symbol": sym, "status": "already_following"}
-    return {"user_email": email, "symbol": sym, "status": "added"}
+        return {"user_id": user_id, "user_email": email, "symbol": sym, "status": "already_following"}
+    return {"user_id": user_id, "user_email": email, "symbol": sym, "status": "added"}
+
+
+@app.delete("/watchlist/by-id/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_user_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
+    db.execute(delete(WatchlistItem).where(WatchlistItem.user_id == user_id))
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.get("/watchlist/{email}")
 def get_watchlist(email: EmailStr, db: Session = Depends(get_db)):
     email_clean = email.lower().strip()
-    verify_user_exists(email_clean)
+    user = resolve_user(email_clean)
     symbols = db.execute(
-        select(WatchlistItem.symbol).where(WatchlistItem.user_email == email_clean)
+        select(WatchlistItem.symbol).where(WatchlistItem.user_id == user["id"])
     ).scalars().all()
-    return {"user_email": email_clean, "symbols": list(symbols)}
+    return {"user_id": user["id"], "user_email": email_clean, "symbols": list(symbols)}
 
 
 @app.delete("/watchlist/{email}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_from_watchlist(email: EmailStr, symbol: str, db: Session = Depends(get_db)):
+    user = resolve_user(email.lower().strip())
     res = db.execute(
         delete(WatchlistItem).where(
-            WatchlistItem.user_email == email.lower().strip(),
+            WatchlistItem.user_id == user["id"],
             WatchlistItem.symbol == symbol.upper().strip(),
         )
     )
     db.commit()
     if res.rowcount == 0:
         raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@app.delete("/watchlist/{email}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_user_watchlist(email: EmailStr, db: Session = Depends(get_db)):
-    db.execute(delete(WatchlistItem).where(WatchlistItem.user_email == email.strip().lower()))
-    db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

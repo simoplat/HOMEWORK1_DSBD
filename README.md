@@ -50,9 +50,14 @@ curl -X POST http://localhost:8004/orders \
 curl http://localhost:8003/portfolios/mario@example.com
 curl "http://localhost:8004/orders?user_email=mario@example.com"
 
-# 6. Chiusura account (dopo aver venduto tutte le azioni): ritira il cash ed elimina l'utente
+# 6. Chiusura account: la prima DELETE porta l'utente in stato DELETING (blocca BUY/nuovi portafogli/watchlist)
+#    e restituisce 409 finche' ci sono azioni o cash; dopo vendita e withdraw, la DELETE completa in DELETED.
+curl -X DELETE http://localhost:8001/users/mario@example.com
 curl -X POST http://localhost:8003/portfolios/mario@example.com/withdraw
 curl -X DELETE http://localhost:8001/users/mario@example.com
+
+# 7. E' possibile creare un nuovo account con la stessa email (avendo un nuovo ID univoco)
+curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d '{"email":"mario@example.com"}'
 ```
 
-Per i dettagli architetturali e le scelte progettuali consultare [RELAZIONE.md](RELAZIONE.md) e [database-schema.md](database-schema.md).
+> **Nota sullo schema DB**: dopo aggiornamenti ai modelli di tabella, ricostruire i volumi con `docker compose down -v && docker compose up --build`.
