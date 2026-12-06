@@ -226,7 +226,7 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
     user = resolve_user(email)
     if user["status"] != "ACTIVE":
         raise HTTPException(
-            status_code=409,
+            status_code=403,
             detail="Account in fase di cancellazione: impossibile modificare la watchlist",
         )
     user_id = user["id"]
@@ -245,7 +245,7 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
                 if collection.status == "PROVIDER_ERROR":
                     raise HTTPException(status_code=503, detail="Provider prezzi temporaneamente non disponibile")
                 if collection.status == "NO_DATA":
-                    raise HTTPException(status_code=400, detail=f"Nessuno storico disponibile per '{sym}'")
+                    raise HTTPException(status_code=404, detail=f"Nessuno storico disponibile per '{sym}'")
 
     stmt = (
         pg_insert(WatchlistItem)
@@ -274,7 +274,7 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
             )
             db.commit()
         raise HTTPException(
-            status_code=409,
+            status_code=403,
             detail="Account in fase di cancellazione: impossibile aggiungere alla watchlist",
         )
 

@@ -84,7 +84,7 @@ def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
     user = resolve_user(email)
     if user["status"] != "ACTIVE":
-        raise HTTPException(409, "Account in fase di cancellazione: impossibile aprire un portafoglio")
+        raise HTTPException(403, "Account in fase di cancellazione: impossibile aprire un portafoglio")
 
     user_id = user["id"]
     pf = Portfolio(user_id=user_id, user_email=email, status="ACTIVE", cash=INITIAL_CASH)
@@ -105,7 +105,7 @@ def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
 
     if latest is None or latest.get("status") != "ACTIVE":
         _cleanup_untouched_portfolio(db, user_id)
-        raise HTTPException(409, "Account in fase di cancellazione: impossibile aprire un portafoglio")
+        raise HTTPException(403, "Account in fase di cancellazione: impossibile aprire un portafoglio")
 
     db.refresh(pf)
     logger.info("Portafoglio aperto per user_id=%s (%s) con %s USD", user_id, email, INITIAL_CASH)

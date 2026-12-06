@@ -3,8 +3,11 @@ Microservizio orders (porta 8004).
 
 POST   /orders                  Inserisce un ordine. Header obbligatorio: Idempotency-Key (UUID).
                                 201 nuovo | 200 replay | 202 PENDING (riprovare con stessa chiave)
-                                409 chiave riusata con payload diverso / acquisto in DELETING
-                                422 payload/chiave non validi o fondi/azioni insufficienti
+                                403 acquisto in DELETING / account in chiusura finale
+                                404 utente, portafoglio o prezzo (NO_PRICE) non trovato
+                                409 chiave riusata con payload diverso
+                                422 payload/chiave/prezzo non validi, fondi o azioni insufficienti
+                                502 errori definitivi gRPC verso portfolio (diversi da INVALID_ARGUMENT)
 GET    /orders/{id}             Un ordine
 GET    /orders?user_email=      Ordini dell'account attivo/in cancellazione dell'utente
 DELETE /orders/by-user/{user_id} Elimina gli ordini di un user_id (usato alla cancellazione utente)
@@ -211,7 +214,7 @@ def process(order: Order, db: Session) -> Order:
         if u is not None and (u.get("status") == "DELETED" or u.get("portfolio_deleted")):
             db.delete(order)
             db.commit()
-            raise HTTPException(409, "Account eliminato o in chiusura finale")
+            raise HTTPException(403, "Account eliminato o in chiusura finale")
 
     if res.status == pb2.APPLIED:
         order.status, order.reason = "EXECUTED", None
@@ -231,11 +234,22 @@ def same_payload(order: Order, email: str, symbol: str, body: OrderCreate) -> bo
 def _status_code_for_order(order: Order, created: bool) -> int:
     if order.status == "PENDING":
         return 202
-    if order.reason in ("REJECTED_INSUFFICIENT_CASH", "REJECTED_INSUFFICIENT_SHARES"):
-        return 422
+    if order.status == "EXECUTED":
+        return 201 if created else 200
+    if order.reason in ("NO_PRICE", "PORTFOLIO_NOT_FOUND"):
+        return 404
     if order.reason in ("USER_DELETING", "REJECTED_USER_DELETING"):
-        return 409
-    return 201 if created else 200
+        return 403
+    if order.reason in (
+        "REJECTED_INSUFFICIENT_CASH",
+        "REJECTED_INSUFFICIENT_SHARES",
+        "INVALID_PRICE",
+        "PORTFOLIO_RPC_INVALID_ARGUMENT",
+    ):
+        return 422
+    if order.reason and order.reason.startswith("PORTFOLIO_RPC_"):
+        return 502
+    return 422
 
 
 @app.get("/health")
@@ -254,15 +268,18 @@ def create_order(
     key = str(idempotency_key)
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
 
+    # Verifica prima lo stato dell'account rispetto all'Idempotency-Key, cosi' un BUY
+    # durante DELETING segnala sempre il blocco dell'account (anche riusando una vecchia key).
+    user = resolve_user(email)
+    if body.side == "BUY" and user["status"] != "ACTIVE":
+        raise HTTPException(403, "Account in fase di cancellazione: acquisti non consentiti")
+    if body.side == "SELL" and user.get("portfolio_deleted"):
+        raise HTTPException(403, "Account in chiusura finale: portafoglio gia' eliminato")
+
     # Inserisce l'ordine o recupera quello esistente (la PK risolve le richieste concorrenti).
     created = False
     order = db.get(Order, key)
     if order is None:
-        user = resolve_user(email)
-        if body.side == "BUY" and user["status"] != "ACTIVE":
-            raise HTTPException(409, "Account in fase di cancellazione: acquisti non consentiti")
-        if body.side == "SELL" and user.get("portfolio_deleted"):
-            raise HTTPException(409, "Account in chiusura finale: portafoglio gia' eliminato")
         order = Order(
             id=key,
             user_id=user["id"],
@@ -295,10 +312,10 @@ def create_order(
         if latest_user is None or latest_user.get("status") == "DELETED" or latest_user.get("portfolio_deleted"):
             db.delete(order)
             db.commit()
-            raise HTTPException(409, "Account eliminato o in chiusura finale")
+            raise HTTPException(403, "Account eliminato o in chiusura finale")
         if order.side == "BUY" and latest_user.get("status") != "ACTIVE":
             order = reject(order, db, "USER_DELETING")
-            response.status_code = 409
+            response.status_code = 403
             return order
 
     order = process(order, db)
