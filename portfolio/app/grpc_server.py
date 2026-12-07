@@ -4,11 +4,12 @@ from decimal import Decimal, InvalidOperation
 
 import grpc
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .database import SessionLocal
 from .generated import portfolio_pb2 as pb2
 from .generated import portfolio_pb2_grpc as pb2_grpc
-from .models import AppliedOrder, Portfolio, Position
+from .models import AppliedOrder, Portfolio, PortfolioLifecycle, Position
 from .request_id import request_id_var
 from .users_client import UsersServiceUnavailable, fetch_user_by_id
 
@@ -67,6 +68,19 @@ class PortfolioService(pb2_grpc.PortfolioServicer):
             user_active = user is not None and user.get("status") == "ACTIVE"
 
         with SessionLocal() as db, db.begin():
+            db.execute(
+                pg_insert(PortfolioLifecycle)
+                .values(user_id=user_id, status="OPEN")
+                .on_conflict_do_nothing(index_elements=["user_id"])
+            )
+            lifecycle = db.execute(
+                select(PortfolioLifecycle)
+                .where(PortfolioLifecycle.user_id == user_id)
+                .with_for_update()
+            ).scalar_one()
+            if lifecycle.status == "CLOSED":
+                return _reply("PORTFOLIO_NOT_FOUND", "0", 0, msg="portafoglio chiuso")
+
             # Lock di riga sul portafoglio: serializza gli ordini dello stesso utente.
             pf = db.execute(select(Portfolio).where(Portfolio.user_id == user_id)
                             .with_for_update()).scalar_one_or_none()
@@ -83,7 +97,7 @@ class PortfolioService(pb2_grpc.PortfolioServicer):
                 return _reply(done.status, pf.cash, held, replayed=True, msg="duplicato")
 
             if request.side == pb2.BUY:
-                if not user_active or pf.status != "ACTIVE":
+                if not user_active or lifecycle.status != "OPEN" or pf.status != "ACTIVE":
                     status = "REJECTED_USER_DELETING"
                 elif pf.cash < total:
                     status = "REJECTED_INSUFFICIENT_CASH"

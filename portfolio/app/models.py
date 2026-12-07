@@ -26,6 +26,17 @@ class Portfolio(Base):
     )
 
 
+class PortfolioLifecycle(Base):
+    """Persistent per-user gate; CLOSED prevents delayed requests recreating a portfolio."""
+
+    __tablename__ = "portfolio_lifecycle"
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
+    __table_args__ = (
+        CheckConstraint("status IN ('OPEN', 'CLOSING', 'CLOSED')", name="ck_portfolio_lifecycle_status"),
+    )
+
+
 class Position(Base):
     __tablename__ = "positions"
     user_id: Mapped[str] = mapped_column(

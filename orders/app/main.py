@@ -28,6 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import EmailStr
 from sqlalchemy import delete, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
@@ -35,7 +36,7 @@ from sqlalchemy.orm import Session
 from .database import get_db, init_db
 from .generated import portfolio_pb2 as pb2
 from .generated import portfolio_pb2_grpc as pb2_grpc
-from .models import Order
+from .models import Order, OrderUserLifecycle
 from .request_id import request_id_var, setup_logging
 from .schemas import OrderCreate, OrderOut
 
@@ -225,10 +226,23 @@ def process(order: Order, db: Session) -> Order:
     return order
 
 
-def same_payload(order: Order, email: str, symbol: str, body: OrderCreate) -> bool:
-    return (order.user_email, order.symbol, order.side, order.quantity) == (
-        email, symbol, body.side, body.quantity
+def same_payload(order: Order, user_id: str, email: str, symbol: str, body: OrderCreate) -> bool:
+    return (order.user_id, order.user_email, order.symbol, order.side, order.quantity) == (
+        user_id, email, symbol, body.side, body.quantity
     )
+
+
+def lock_order_user_lifecycle(db: Session, user_id: str) -> OrderUserLifecycle:
+    db.execute(
+        pg_insert(OrderUserLifecycle)
+        .values(user_id=user_id, status="OPEN")
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    return db.execute(
+        select(OrderUserLifecycle)
+        .where(OrderUserLifecycle.user_id == user_id)
+        .with_for_update()
+    ).scalar_one()
 
 
 def _status_code_for_order(order: Order, created: bool) -> int:
@@ -268,18 +282,22 @@ def create_order(
     key = str(idempotency_key)
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
 
-    # Verifica prima lo stato dell'account rispetto all'Idempotency-Key, cosi' un BUY
-    # durante DELETING segnala sempre il blocco dell'account (anche riusando una vecchia key).
     user = resolve_user(email)
-    if body.side == "BUY" and user["status"] != "ACTIVE":
-        raise HTTPException(403, "Account in fase di cancellazione: acquisti non consentiti")
-    if body.side == "SELL" and user.get("portfolio_deleted"):
-        raise HTTPException(403, "Account in chiusura finale: portafoglio gia' eliminato")
 
     # Inserisce l'ordine o recupera quello esistente (la PK risolve le richieste concorrenti).
     created = False
     order = db.get(Order, key)
     if order is None:
+        lifecycle = lock_order_user_lifecycle(db, user["id"])
+        if lifecycle.status != "OPEN":
+            db.rollback()
+            raise HTTPException(403, "Account in chiusura finale: nuovi ordini non consentiti")
+        if body.side == "BUY" and user["status"] != "ACTIVE":
+            db.rollback()
+            raise HTTPException(403, "Account in fase di cancellazione: acquisti non consentiti")
+        if body.side == "SELL" and user.get("portfolio_deleted"):
+            db.rollback()
+            raise HTTPException(403, "Account in chiusura finale: portafoglio gia' eliminato")
         order = Order(
             id=key,
             user_id=user["id"],
@@ -299,25 +317,16 @@ def create_order(
     order = db.execute(select(Order).where(Order.id == key).with_for_update()).scalar_one_or_none()
     if order is None:
         raise HTTPException(503, "Ordine non disponibile; riprovare")
-    if not same_payload(order, email, symbol, body):
+    if not same_payload(order, user["id"], email, symbol, body):
         raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
 
     if order.status != "PENDING":
         response.status_code = _status_code_for_order(order, created=False)
         return order
 
-    # Su retry di un ordine rimasto PENDING, riverifica lo stato attuale dell'utente per ID.
-    if not created:
-        latest_user = get_user_by_id(order.user_id)
-        if latest_user is None or latest_user.get("status") == "DELETED" or latest_user.get("portfolio_deleted"):
-            db.delete(order)
-            db.commit()
-            raise HTTPException(403, "Account eliminato o in chiusura finale")
-        if order.side == "BUY" and latest_user.get("status") != "ACTIVE":
-            order = reject(order, db, "USER_DELETING")
-            response.status_code = 403
-            return order
-
+    # Anche un PENDING durante DELETING va risolto via gRPC: potrebbe essere gia'
+    # stato applicato prima di un timeout. ApplyOrder restituisce il replay registrato
+    # oppure rifiuta l'operazione non ancora applicata in base al lifecycle del portfolio.
     order = process(order, db)
     response.status_code = _status_code_for_order(order, created=created)
     return order
@@ -325,6 +334,8 @@ def create_order(
 
 @app.delete("/orders/by-user/{user_id}", status_code=204)
 def delete_user_orders(user_id: str, db: Session = Depends(get_db)):
+    lifecycle = lock_order_user_lifecycle(db, user_id)
+    lifecycle.status = "CLOSED"
     db.execute(delete(Order).where(Order.user_id == user_id))
     db.commit()
     logger.info("Ordini eliminati per user_id=%s", user_id)

@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Date, DateTime, Numeric, String
+from sqlalchemy import BigInteger, CheckConstraint, Date, DateTime, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .database import Base
@@ -25,3 +25,14 @@ class Order(Base):
     price_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class OrderUserLifecycle(Base):
+    """Local admission gate prevents late orders from recreating deleted user data."""
+
+    __tablename__ = "order_user_lifecycle"
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
+    __table_args__ = (
+        CheckConstraint("status IN ('OPEN', 'CLOSED')", name="ck_order_user_lifecycle_status"),
+    )

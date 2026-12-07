@@ -20,14 +20,15 @@ from decimal import Decimal
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import EmailStr
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from .database import get_db, init_db
 from .grpc_server import start_grpc
-from .models import AppliedOrder, Portfolio
+from .models import AppliedOrder, Portfolio, PortfolioLifecycle
 from .request_id import request_id_var, setup_logging
 from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
 from .users_client import UsersServiceUnavailable, fetch_user_by_id, resolve_user
@@ -87,6 +88,11 @@ def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
         raise HTTPException(403, "Account in fase di cancellazione: impossibile aprire un portafoglio")
 
     user_id = user["id"]
+    lifecycle = lock_portfolio_lifecycle(db, user_id)
+    if lifecycle.status != "OPEN":
+        db.rollback()
+        raise HTTPException(403, "Portafoglio in chiusura o gia' eliminato")
+
     pf = Portfolio(user_id=user_id, user_email=email, status="ACTIVE", cash=INITIAL_CASH)
     db.add(pf)
     try:
@@ -113,6 +119,7 @@ def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
 
 
 def _cleanup_untouched_portfolio(db: Session, user_id: str) -> None:
+    lock_portfolio_lifecycle(db, user_id)
     pf = db.execute(select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()).scalar_one_or_none()
     if pf is None:
         db.commit()
@@ -123,6 +130,19 @@ def _cleanup_untouched_portfolio(db: Session, user_id: str) -> None:
     if applied_count == 0 and pf.cash == INITIAL_CASH and not pf.positions:
         db.delete(pf)
     db.commit()
+
+
+def lock_portfolio_lifecycle(db: Session, user_id: str) -> PortfolioLifecycle:
+    db.execute(
+        pg_insert(PortfolioLifecycle)
+        .values(user_id=user_id, status="OPEN")
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    return db.execute(
+        select(PortfolioLifecycle)
+        .where(PortfolioLifecycle.user_id == user_id)
+        .with_for_update()
+    ).scalar_one()
 
 
 @app.get("/portfolios/{email}", response_model=PortfolioOut)
@@ -140,6 +160,10 @@ def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
     normalized_email = email.strip().lower()
     user = resolve_user(normalized_email)
     user_id = user["id"]
+    lifecycle = lock_portfolio_lifecycle(db, user_id)
+    if lifecycle.status == "CLOSED":
+        db.rollback()
+        raise HTTPException(404, "Portafoglio non trovato")
     pf = db.execute(
         select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()
     ).scalar_one_or_none()
@@ -161,22 +185,25 @@ def delete_portfolio_by_id(user_id: str, db: Session = Depends(get_db)):
     Elimina il portafoglio solo se saldo e posizioni sono a zero.
     In caso contrario marca il portafoglio come CLOSING (bloccando nuovi BUY in gRPC) e risponde 409.
     """
+    lifecycle = lock_portfolio_lifecycle(db, user_id)
+    if lifecycle.status == "CLOSED":
+        db.commit()
+        return Response(status_code=204)
+
     pf = db.execute(
         select(Portfolio).where(Portfolio.user_id == user_id).with_for_update()
     ).scalar_one_or_none()
     if pf is not None:
         if pf.cash != Decimal("0") or any(position.quantity != 0 for position in pf.positions):
-            if pf.status != "CLOSING":
-                pf.status = "CLOSING"
-                db.commit()
-            else:
-                db.commit()
+            lifecycle.status = "CLOSING"
+            pf.status = "CLOSING"
+            db.commit()
             raise HTTPException(
                 status_code=409,
                 detail="Portafoglio non vuoto: saldo e quantita' delle azioni devono essere zero",
             )
         db.delete(pf)
-    db.execute(delete(AppliedOrder).where(AppliedOrder.user_id == user_id))
+    lifecycle.status = "CLOSED"
     db.commit()
     logger.info("Portafoglio eliminato per user_id=%s", user_id)
     return Response(status_code=204)
