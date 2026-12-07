@@ -22,6 +22,17 @@ def _reply(status_name, cash, qty, replayed=False, msg=""):
                                position_quantity=qty, replayed=replayed, message=msg)
 
 
+def _validate_replay(done, user_id, symbol, side, quantity, price, context):
+    if (
+        done.user_id != user_id
+        or done.symbol != symbol
+        or done.side != side
+        or done.quantity != quantity
+        or done.price != price
+    ):
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, "order_id gia' usato con dati diversi")
+
+
 class PortfolioService(pb2_grpc.PortfolioServicer):
     def ApplyOrder(self, request, context):
         # il request id arriva nei metadata gRPC e finisce in ogni riga di log
@@ -42,7 +53,7 @@ class PortfolioService(pb2_grpc.PortfolioServicer):
             logger.warning("richiesta non valida")
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "richiesta non valida")
 
-        user_id, symbol, qty = request.user_id.strip(), request.symbol.upper(), request.quantity
+        user_id, symbol, qty = request.user_id.strip(), request.symbol.strip().upper(), request.quantity
         side = pb2.Side.Name(request.side)
         total = (price * qty).quantize(Q)
 
@@ -50,6 +61,7 @@ class PortfolioService(pb2_grpc.PortfolioServicer):
         with SessionLocal() as db:
             done = db.get(AppliedOrder, request.order_id)
             if done:
+                _validate_replay(done, user_id, symbol, side, qty, price, context)
                 pf = db.get(Portfolio, user_id)
                 pos = db.get(Position, (user_id, symbol))
                 cash = pf.cash if pf else Decimal("0")
@@ -93,6 +105,7 @@ class PortfolioService(pb2_grpc.PortfolioServicer):
             pos = db.get(Position, (user_id, symbol))
             held = pos.quantity if pos else 0
             if done:
+                _validate_replay(done, user_id, symbol, side, qty, price, context)
                 logger.info("order=%s duplicato -> replay (%s)", done.order_id, done.status)
                 return _reply(done.status, pf.cash, held, replayed=True, msg="duplicato")
 

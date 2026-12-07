@@ -3,8 +3,8 @@ Microservizio portfolio (REST 8003, gRPC 50051).
 
 REST:
   POST   /portfolios                  Apre un portafoglio (10.000 USD) per un utente ACTIVE
-  GET    /portfolios/{email}          Cash e quantita' per simbolo
-  POST   /portfolios/{email}/withdraw Preleva tutto il cash se non ci sono azioni in portafoglio
+  GET    /portfolios/by-id/{user_id}   Cash e quantita' per simbolo
+  POST   /portfolios/by-id/{user_id}/withdraw Preleva tutto il cash se non ci sono azioni
   DELETE /portfolios/by-id/{user_id}  Elimina solo se saldo e posizioni sono a zero (409 altrimenti, marcando CLOSING)
   GET    /health
 gRPC:
@@ -19,7 +19,6 @@ from decimal import Decimal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import EmailStr
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -31,7 +30,7 @@ from .grpc_server import start_grpc
 from .models import AppliedOrder, Portfolio, PortfolioLifecycle
 from .request_id import request_id_var, setup_logging
 from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
-from .users_client import UsersServiceUnavailable, fetch_user_by_id, resolve_user
+from .users_client import UsersServiceUnavailable, fetch_user_by_id
 
 setup_logging()
 logger = logging.getLogger("portfolio")
@@ -83,11 +82,18 @@ def health(db: Session = Depends(get_db)):
 @app.post("/portfolios", response_model=PortfolioOut, status_code=201)
 def open_portfolio(body: PortfolioCreate, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
-    user = resolve_user(email)
+    user_id = body.user_id.strip()
+    try:
+        user = fetch_user_by_id(user_id)
+    except UsersServiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if user is None or user.get("status") == "DELETED":
+        raise HTTPException(404, "Utente non trovato")
+    if user.get("email", "").strip().lower() != email:
+        raise HTTPException(409, "user_id non corrisponde all'email")
     if user["status"] != "ACTIVE":
         raise HTTPException(403, "Account in fase di cancellazione: impossibile aprire un portafoglio")
 
-    user_id = user["id"]
     lifecycle = lock_portfolio_lifecycle(db, user_id)
     if lifecycle.status != "OPEN":
         db.rollback()
@@ -145,21 +151,23 @@ def lock_portfolio_lifecycle(db: Session, user_id: str) -> PortfolioLifecycle:
     ).scalar_one()
 
 
-@app.get("/portfolios/{email}", response_model=PortfolioOut)
-def get_portfolio(email: EmailStr, db: Session = Depends(get_db)):
-    user = resolve_user(email.strip().lower())
-    pf = db.get(Portfolio, user["id"])
+@app.get("/portfolios/by-id/{user_id}", response_model=PortfolioOut)
+def get_portfolio_by_id(user_id: str, db: Session = Depends(get_db)):
+    pf = db.get(Portfolio, user_id)
     if pf is None:
         raise HTTPException(404, "Portafoglio non trovato")
     return pf
 
 
-@app.post("/portfolios/{email}/withdraw", response_model=CashWithdrawalOut)
-def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
+@app.post("/portfolios/by-id/{user_id}/withdraw", response_model=CashWithdrawalOut)
+def withdraw_cash(user_id: str, db: Session = Depends(get_db)):
     """Simula il ritiro di tutto il cash: consentito in ACTIVE o DELETING solo senza azioni."""
-    normalized_email = email.strip().lower()
-    user = resolve_user(normalized_email)
-    user_id = user["id"]
+    try:
+        user = fetch_user_by_id(user_id)
+    except UsersServiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if user is None or user.get("status") == "DELETED":
+        raise HTTPException(404, "Utente non trovato")
     lifecycle = lock_portfolio_lifecycle(db, user_id)
     if lifecycle.status == "CLOSED":
         db.rollback()
@@ -175,7 +183,7 @@ def withdraw_cash(email: EmailStr, db: Session = Depends(get_db)):
     withdrawn = pf.cash
     pf.cash = Decimal("0")
     db.commit()
-    logger.info("Ritirati %s USD dal portafoglio di user_id=%s (%s)", withdrawn, user_id, normalized_email)
+    logger.info("Ritirati %s USD dal portafoglio di user_id=%s", withdrawn, user_id)
     return CashWithdrawalOut(withdrawn=withdrawn)
 
 

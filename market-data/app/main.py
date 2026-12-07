@@ -4,7 +4,8 @@ Microservizio market-data (porta 8002).
 POST   /watchlist                  Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; solo utenti ACTIVE)
 GET    /watchlist/{email}          Restituisce i simboli seguiti dall'account corrente dell'utente
 DELETE /watchlist/by-id/{user_id}  Elimina l'intera watchlist di un user_id (idempotente, uso interno)
-DELETE /watchlist/{email}/{symbol} Rimuove un simbolo dalla watchlist dell'utente
+DELETE /watchlist/by-id/{user_id}/{symbol} Rimuove un simbolo dalla watchlist
+GET    /watchlist/by-id/{user_id}  Restituisce la watchlist dell'identita' esatta
 GET    /prices/{symbol}/latest     Ultima chiusura OHLCV + data
 GET    /prices/{symbol}/history    Storico recente (default 30 giorni)
 GET    /prices/{symbol}/average    Media delle chiusure degli ultimi N giorni
@@ -32,7 +33,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal, get_db, init_db
-from .models import DailyPrice, WatchlistItem
+from .models import DailyPrice, WatchlistItem, WatchlistLifecycle
 from .request_id import request_id_var, setup_logging
 from .schemas import (
     AveragePriceResponse,
@@ -208,6 +209,19 @@ def get_user_by_id(user_id: str) -> dict | None:
     raise HTTPException(status_code=502, detail="Errore nella verifica utente")
 
 
+def lock_watchlist_lifecycle(db: Session, user_id: str) -> WatchlistLifecycle:
+    db.execute(
+        pg_insert(WatchlistLifecycle)
+        .values(user_id=user_id, status="OPEN")
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    return db.execute(
+        select(WatchlistLifecycle)
+        .where(WatchlistLifecycle.user_id == user_id)
+        .with_for_update()
+    ).scalar_one()
+
+
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
@@ -222,14 +236,18 @@ def health(db: Session = Depends(get_db)):
 def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = Depends(get_db)):
     email = item.user_email.lower().strip()
     sym = item.symbol.upper().strip()
+    user_id = item.user_id.strip()
 
-    user = resolve_user(email)
+    user = get_user_by_id(user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Utente non trovato")
+    if user["email"].strip().lower() != email:
+        raise HTTPException(status_code=409, detail="user_id non corrisponde all'email")
     if user["status"] != "ACTIVE":
         raise HTTPException(
             status_code=403,
             detail="Account in fase di cancellazione: impossibile modificare la watchlist",
         )
-    user_id = user["id"]
 
     existing_count = db.execute(
         select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
@@ -247,6 +265,16 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
                 if collection.status == "NO_DATA":
                     raise HTTPException(status_code=404, detail=f"Nessuno storico disponibile per '{sym}'")
 
+    lifecycle = lock_watchlist_lifecycle(db, user_id)
+    if lifecycle.status != "OPEN":
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Watchlist chiusa per questo account")
+
+    latest_user = get_user_by_id(user_id)
+    if latest_user is None or latest_user.get("status") != "ACTIVE":
+        db.rollback()
+        raise HTTPException(status_code=403, detail="Account in fase di cancellazione")
+
     stmt = (
         pg_insert(WatchlistItem)
         .values(user_id=user_id, symbol=sym)
@@ -256,28 +284,6 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
     inserted = db.execute(stmt).scalar_one_or_none() is not None
     db.commit()
 
-    # Verifica post-commit anti-TOCTOU (la chiamata yfinance puo' aver impiegato secondi).
-    try:
-        latest_user = get_user_by_id(user_id)
-    except HTTPException:
-        if inserted:
-            db.execute(
-                delete(WatchlistItem).where(WatchlistItem.user_id == user_id, WatchlistItem.symbol == sym)
-            )
-            db.commit()
-        raise
-
-    if latest_user is None or latest_user.get("status") != "ACTIVE":
-        if inserted:
-            db.execute(
-                delete(WatchlistItem).where(WatchlistItem.user_id == user_id, WatchlistItem.symbol == sym)
-            )
-            db.commit()
-        raise HTTPException(
-            status_code=403,
-            detail="Account in fase di cancellazione: impossibile aggiungere alla watchlist",
-        )
-
     if not inserted:
         response.status_code = status.HTTP_200_OK
         return {"user_id": user_id, "user_email": email, "symbol": sym, "status": "already_following"}
@@ -286,9 +292,22 @@ def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = D
 
 @app.delete("/watchlist/by-id/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_user_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
+    lifecycle = lock_watchlist_lifecycle(db, user_id)
+    lifecycle.status = "CLOSED"
     db.execute(delete(WatchlistItem).where(WatchlistItem.user_id == user_id))
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.get("/watchlist/by-id/{user_id}")
+def get_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
+    user = get_user_by_id(user_id)
+    if user is None or user.get("status") == "DELETED":
+        raise HTTPException(status_code=404, detail="Utente non trovato")
+    symbols = db.execute(
+        select(WatchlistItem.symbol).where(WatchlistItem.user_id == user_id)
+    ).scalars().all()
+    return {"user_id": user_id, "user_email": user["email"], "symbols": list(symbols)}
 
 
 @app.get("/watchlist/{email}")
@@ -301,12 +320,15 @@ def get_watchlist(email: EmailStr, db: Session = Depends(get_db)):
     return {"user_id": user["id"], "user_email": email_clean, "symbols": list(symbols)}
 
 
-@app.delete("/watchlist/{email}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_from_watchlist(email: EmailStr, symbol: str, db: Session = Depends(get_db)):
-    user = resolve_user(email.lower().strip())
+@app.delete("/watchlist/by-id/{user_id}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_from_watchlist_by_id(user_id: str, symbol: str, db: Session = Depends(get_db)):
+    lifecycle = lock_watchlist_lifecycle(db, user_id)
+    if lifecycle.status == "CLOSED":
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Watchlist non trovata")
     res = db.execute(
         delete(WatchlistItem).where(
-            WatchlistItem.user_id == user["id"],
+            WatchlistItem.user_id == user_id,
             WatchlistItem.symbol == symbol.upper().strip(),
         )
     )

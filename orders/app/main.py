@@ -9,7 +9,7 @@ POST   /orders                  Inserisce un ordine. Header obbligatorio: Idempo
                                 422 payload/chiave/prezzo non validi, fondi o azioni insufficienti
                                 502 errori definitivi gRPC verso portfolio (diversi da INVALID_ARGUMENT)
 GET    /orders/{id}             Un ordine
-GET    /orders?user_email=      Ordini dell'account attivo/in cancellazione dell'utente
+GET    /orders?user_id=         Ordini dell'identita' esatta dell'utente
 DELETE /orders/by-user/{user_id} Elimina gli ordini di un user_id (usato alla cancellazione utente)
 GET    /health
 """
@@ -26,7 +26,6 @@ import grpc
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import EmailStr
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -120,17 +119,6 @@ def http_get(url: str):
             time.sleep(delay)
             delay *= 2
     return None
-
-
-def resolve_user(email: str) -> dict:
-    r = http_get(f"{USERS_URL}/users/{email}")
-    if r is None:
-        raise HTTPException(503, "Servizio users temporaneamente non disponibile")
-    if r.status_code == 404:
-        raise HTTPException(404, "Utente non trovato")
-    if r.status_code != 200:
-        raise HTTPException(502, "Errore nella verifica utente")
-    return r.json()
 
 
 def get_user_by_id(user_id: str) -> dict | None:
@@ -281,14 +269,18 @@ def create_order(
 ):
     key = str(idempotency_key)
     email, symbol = body.user_email.strip().lower(), body.symbol.strip().upper()
-
-    user = resolve_user(email)
+    user_id = body.user_id.strip()
+    user = get_user_by_id(user_id)
+    if user is None or user.get("status") == "DELETED":
+        raise HTTPException(404, "Utente non trovato")
+    if user.get("email", "").strip().lower() != email:
+        raise HTTPException(409, "user_id non corrisponde all'email")
 
     # Inserisce l'ordine o recupera quello esistente (la PK risolve le richieste concorrenti).
     created = False
     order = db.get(Order, key)
     if order is None:
-        lifecycle = lock_order_user_lifecycle(db, user["id"])
+        lifecycle = lock_order_user_lifecycle(db, user_id)
         if lifecycle.status != "OPEN":
             db.rollback()
             raise HTTPException(403, "Account in chiusura finale: nuovi ordini non consentiti")
@@ -300,7 +292,7 @@ def create_order(
             raise HTTPException(403, "Account in chiusura finale: portafoglio gia' eliminato")
         order = Order(
             id=key,
-            user_id=user["id"],
+            user_id=user_id,
             user_email=email,
             symbol=symbol,
             side=body.side,
@@ -317,7 +309,7 @@ def create_order(
     order = db.execute(select(Order).where(Order.id == key).with_for_update()).scalar_one_or_none()
     if order is None:
         raise HTTPException(503, "Ordine non disponibile; riprovare")
-    if not same_payload(order, user["id"], email, symbol, body):
+    if not same_payload(order, user_id, email, symbol, body):
         raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
 
     if order.status != "PENDING":
@@ -351,8 +343,9 @@ def get_order(order_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/orders", response_model=list[OrderOut])
-def list_orders(user_email: EmailStr, db: Session = Depends(get_db)):
-    email = user_email.strip().lower()
-    user = resolve_user(email)
-    q = select(Order).where(Order.user_id == user["id"]).order_by(Order.created_at.desc())
+def list_orders(user_id: str, db: Session = Depends(get_db)):
+    user = get_user_by_id(user_id)
+    if user is None:
+        raise HTTPException(404, "Utente non trovato")
+    q = select(Order).where(Order.user_id == user_id).order_by(Order.created_at.desc())
     return db.execute(q).scalars().all()

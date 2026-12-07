@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class OrderCreate(BaseModel):
+    user_id: str
     user_email: EmailStr
     symbol: str = Field(min_length=1, max_length=16)
     side: Literal["BUY", "SELL"]

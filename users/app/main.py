@@ -4,7 +4,7 @@ Microservizio users (porta 8001).
 POST   /users                  Registra un utente (201, 409 se email gia' attiva/in cancellazione)
 GET    /users/by-id/{user_id}  Restituisce i dati dell'utente per ID (anche se DELETED)
 GET    /users/{email}          Verifica esistenza dell'account corrente (ACTIVE/DELETING) e restituisce i dati (200, 404)
-DELETE /users/{email}          Avvia/completa la cancellazione: ACTIVE -> DELETING -> DELETED
+DELETE /users/by-id/{user_id}  Avvia/completa la cancellazione: ACTIVE -> DELETING -> DELETED
                                (409 se portafoglio non vuoto restando in DELETING, 503 se servizio giu')
 GET    /health
 """
@@ -143,8 +143,8 @@ def get_user(email: EmailStr, db: Session = Depends(get_db)):
     return user
 
 
-@app.delete("/users/{email}", status_code=204)
-def delete_user(email: EmailStr, db: Session = Depends(get_db)):
+@app.delete("/users/by-id/{user_id}", status_code=204)
+def delete_user(user_id: str, db: Session = Depends(get_db)):
     """
     Macchina a stati ACTIVE -> DELETING -> DELETED:
     1) Porta subito l'utente in DELETING (bloccando acquisti, nuovi portafogli e aggiunte watchlist).
@@ -152,15 +152,15 @@ def delete_user(email: EmailStr, db: Session = Depends(get_db)):
     3) Segna portfolio_deleted=True, poi pulisce watchlist e ordini per user_id.
     4) Porta l'utente in DELETED (liberando l'email per una eventuale nuova registrazione con nuovo ID).
     """
-    normalized_email = norm(email)
     user = db.execute(
         select(User)
-        .where(User.email == normalized_email, User.status != "DELETED")
+        .where(User.id == user_id, User.status != "DELETED")
         .with_for_update()
     ).scalar_one_or_none()
     if user is None:
         return JSONResponse({"detail": "Utente non trovato"}, status_code=404)
 
+    normalized_email = user.email
     user_id = user.id
     if user.status == "ACTIVE":
         user.status = "DELETING"

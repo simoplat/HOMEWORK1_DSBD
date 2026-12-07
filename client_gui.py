@@ -143,9 +143,25 @@ PAGE = """<!doctype html>
   <script>
     const output = document.querySelector("#output");
     const email = () => encodeURIComponent(document.querySelector("#email").value.trim().toLowerCase());
+    const rawEmail = () => document.querySelector("#email").value.trim().toLowerCase();
     const symbol = () => encodeURIComponent(document.querySelector("#symbol").value.trim().toUpperCase());
     const buyKeyInput = document.querySelector("#buy-key");
     const sellKeyInput = document.querySelector("#sell-key");
+    let activeUserId = null;
+    let activeUserEmail = null;
+
+    function setActiveUser(user) {
+      if (user && user.id && user.email) {
+        activeUserId = user.id;
+        activeUserEmail = user.email.trim().toLowerCase();
+      }
+    }
+
+    function requireUserId() {
+      if (activeUserId && activeUserEmail === rawEmail()) return activeUserId;
+      showResult("ERRORE INPUT", "Verifica o crea prima l'utente con questa email");
+      return null;
+    }
 
     function newKey(input) {
       input.value = crypto.randomUUID();
@@ -177,39 +193,79 @@ PAGE = """<!doctype html>
       try {
         const response = await fetch(`/api/${path}`, options);
         const raw = await response.text();
+        let data = null;
         let formatted = raw || "(vuoto)";
         try {
-          formatted = raw ? JSON.stringify(JSON.parse(raw), null, 2) : "(vuoto)";
+          data = raw ? JSON.parse(raw) : null;
+          formatted = raw ? JSON.stringify(data, null, 2) : "(vuoto)";
         } catch (_) {}
         const responseId = response.headers.get("X-Request-ID") || requestId;
         showResult(`${method} /${path} -> ${response.status} (rid=${responseId})`, formatted);
+        return { status: response.status, data };
       } catch (error) {
         showResult(`${method} /${path} -> ERRORE`, error.message);
+        return null;
       }
     }
 
-    document.querySelector("#create-user").onclick = () =>
-      callApi("POST", "users/users", { email: document.querySelector("#email").value.trim() });
-    document.querySelector("#get-user").onclick = () => callApi("GET", `users/users/${email()}`);
-    document.querySelector("#delete-user").onclick = () => callApi("DELETE", `users/users/${email()}`);
-    document.querySelector("#open-portfolio").onclick = () =>
-      callApi("POST", "portfolio/portfolios", { email: document.querySelector("#email").value.trim() });
-    document.querySelector("#get-portfolio").onclick = () => callApi("GET", `portfolio/portfolios/${email()}`);
-    document.querySelector("#withdraw-cash").onclick = () =>
-      callApi("POST", `portfolio/portfolios/${email()}/withdraw`);
-    document.querySelector("#add-watchlist").onclick = () =>
-      callApi("POST", "market/watchlist", {
-        user_email: document.querySelector("#email").value.trim(),
+    document.querySelector("#create-user").onclick = async () => {
+      const result = await callApi("POST", "users/users", { email: document.querySelector("#email").value.trim() });
+      if (result && result.status >= 200 && result.status < 300) setActiveUser(result.data);
+    };
+    document.querySelector("#get-user").onclick = async () => {
+      const result = await callApi("GET", `users/users/${email()}`);
+      if (result && result.status === 200) setActiveUser(result.data);
+    };
+    document.querySelector("#delete-user").onclick = async () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      const result = await callApi("DELETE", `users/users/by-id/${encodeURIComponent(userId)}`);
+      if (result && result.status === 204) {
+        activeUserId = null;
+        activeUserEmail = null;
+      }
+    };
+    document.querySelector("#open-portfolio").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("POST", "portfolio/portfolios", {
+        user_id: userId,
+        email: rawEmail()
+      });
+    };
+    document.querySelector("#get-portfolio").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("GET", `portfolio/portfolios/by-id/${encodeURIComponent(userId)}`);
+    };
+    document.querySelector("#withdraw-cash").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("POST", `portfolio/portfolios/by-id/${encodeURIComponent(userId)}/withdraw`);
+    };
+    document.querySelector("#add-watchlist").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("POST", "market/watchlist", {
+        user_id: userId,
+        user_email: rawEmail(),
         symbol: document.querySelector("#symbol").value.trim()
       });
+    };
     document.querySelector("#remove-watchlist").onclick = () => {
-      if (!email() || !symbol()) {
-        showResult("DELETE /market/watchlist -> ERRORE INPUT", "Inserisci email e simbolo");
+      const userId = requireUserId();
+      if (!userId) return;
+      if (!symbol()) {
+        showResult("DELETE /market/watchlist -> ERRORE INPUT", "Inserisci il simbolo da rimuovere");
         return;
       }
-      callApi("DELETE", `market/watchlist/${email()}/${symbol()}`);
+      callApi("DELETE", `market/watchlist/by-id/${encodeURIComponent(userId)}/${symbol()}`);
     };
-    document.querySelector("#get-watchlist").onclick = () => callApi("GET", `market/watchlist/${email()}`);
+    document.querySelector("#get-watchlist").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("GET", `market/watchlist/by-id/${encodeURIComponent(userId)}`);
+    };
     document.querySelector("#latest-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/latest`);
     document.querySelector("#history-price").onclick = () =>
@@ -236,8 +292,11 @@ PAGE = """<!doctype html>
         return;
       }
       if (quantity === null) return;
+      const userId = requireUserId();
+      if (!userId) return;
       callApi("POST", "orders/orders", {
-        user_email: document.querySelector("#email").value.trim(),
+        user_id: userId,
+        user_email: rawEmail(),
         symbol: orderSymbol,
         side: "BUY",
         quantity
@@ -253,16 +312,22 @@ PAGE = """<!doctype html>
         return;
       }
       if (quantity === null) return;
+      const userId = requireUserId();
+      if (!userId) return;
       callApi("POST", "orders/orders", {
-        user_email: document.querySelector("#email").value.trim(),
+        user_id: userId,
+        user_email: rawEmail(),
         symbol: orderSymbol,
         side: "SELL",
         quantity
       }, { "Idempotency-Key": sellKeyInput.value.trim() });
     };
 
-    document.querySelector("#list-orders").onclick = () =>
-      callApi("GET", `orders/orders?user_email=${email()}`);
+    document.querySelector("#list-orders").onclick = () => {
+      const userId = requireUserId();
+      if (!userId) return;
+      return callApi("GET", `orders/orders?user_id=${encodeURIComponent(userId)}`);
+    };
     document.querySelector("#clear-output").onclick = () => {
       output.replaceChildren();
     };
@@ -275,7 +340,9 @@ PAGE = """<!doctype html>
       emptyOption.textContent = "Nessuna azione posseduta";
       sellSymbolSelect.append(emptyOption);
 
-      const response = await fetch(`/api/portfolio/portfolios/${email()}`);
+      const userId = activeUserId && activeUserEmail === rawEmail() ? activeUserId : null;
+      if (!userId) return;
+      const response = await fetch(`/api/portfolio/portfolios/by-id/${encodeURIComponent(userId)}`);
       if (!response.ok) return;
 
       const portfolio = await response.json();
@@ -300,7 +367,11 @@ PAGE = """<!doctype html>
     newKey(buyKeyInput);
     newKey(sellKeyInput);
     updateSellSymbolOptions();
-    document.querySelector("#email").addEventListener("input", updateSellSymbolOptions);
+    document.querySelector("#email").addEventListener("input", () => {
+      activeUserId = null;
+      activeUserEmail = null;
+      updateSellSymbolOptions();
+    });
     document.querySelector("#create-user").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
     document.querySelector("#delete-user").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));
     document.querySelector("#open-portfolio").addEventListener("click", () => setTimeout(updateSellSymbolOptions, 500));

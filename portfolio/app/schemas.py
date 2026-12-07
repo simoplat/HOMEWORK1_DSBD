@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 
 
 class PortfolioCreate(BaseModel):
+    user_id: str
     email: EmailStr
 
 
