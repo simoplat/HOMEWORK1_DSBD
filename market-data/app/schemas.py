@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
@@ -21,6 +21,11 @@ class OHLCVResponse(BaseModel):
     volume: int
 
 
+class LatestPriceResponse(OHLCVResponse):
+    stale: bool
+    last_successful_collection: datetime | None = None
+
+
 class AveragePriceResponse(BaseModel):
     symbol: str
     days_requested: int
@@ -28,12 +33,45 @@ class AveragePriceResponse(BaseModel):
     average_close: float
 
 
-class PriceCollectionResult(BaseModel):
+class CollectionRunSummary(BaseModel):
+    run_id: str
+    trigger: str
+    status: Literal["in_progress", "success", "partial", "failed"]
+    started_at: datetime
+    finished_at: datetime | None = None
+    collected_symbols: list[str]
+    missing_symbols: list[str]
+    credits_used: int
+    error_summary: str | None = None
+
+
+class ManualCollectionResponse(BaseModel):
+    status: Literal["COMPLETED", "PARTIAL_FAILURE", "FAILED"]
+    run: CollectionRunSummary
+
+
+class OutdatedSymbolInfo(BaseModel):
     symbol: str
-    status: Literal["UPDATED", "NO_DATA", "PROVIDER_ERROR"]
-    rows_saved: int = 0
+    status: Literal["ok", "pending_history", "invalid"]
+    last_saved_date: date | None = None
+    last_attempt_at: datetime | None = None
+    last_error: str | None = None
+    reason: str
 
 
-class PriceCollectionSummary(BaseModel):
-    status: Literal["COMPLETED", "PARTIAL_FAILURE"]
-    results: list[PriceCollectionResult]
+class CreditUsageStatus(BaseModel):
+    quota_date: date
+    credits_used: int
+    daily_limit: int
+    daily_reserve: int
+    collection_budget: int
+    collection_budget_remaining: int
+    total_remaining: int
+
+
+class MarketDataStatusResponse(BaseModel):
+    last_run: CollectionRunSummary | None = None
+    last_successful_collection: datetime | None = None
+    latest_market_date: date | None = None
+    outdated_symbols: list[OutdatedSymbolInfo]
+    credit_usage: CreditUsageStatus

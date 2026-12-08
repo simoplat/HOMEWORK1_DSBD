@@ -8,3 +8,5 @@ _pycache__/
 .generated/
 /portfolio/app/generated/
 /orders/app/generated/
+
+/market-data/tests/

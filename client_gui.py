@@ -94,6 +94,7 @@ PAGE = """<!doctype html>
       </label>
       <button id="avg-price" class="secondary">Media</button>
       <button id="collect">Raccogli (/collect)</button>
+      <button id="market-status" class="secondary">Stato (/status)</button>
     </div>
   </section>
 
@@ -273,6 +274,7 @@ PAGE = """<!doctype html>
     document.querySelector("#avg-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/average?days=${encodeURIComponent(document.querySelector("#days").value.trim())}`);
     document.querySelector("#collect").onclick = () => callApi("POST", "market/collect");
+    document.querySelector("#market-status").onclick = () => callApi("GET", "market/status");
 
     function validateQuantity(quantityValue) {
       const quantity = Number(quantityValue);

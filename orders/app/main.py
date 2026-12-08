@@ -6,7 +6,7 @@ POST   /orders                  Inserisce un ordine. Header obbligatorio: Idempo
                                 403 acquisto in DELETING / account in chiusura finale
                                 404 utente, portafoglio o prezzo (NO_PRICE) non trovato
                                 409 chiave riusata con payload diverso
-                                422 payload/chiave/prezzo non validi, fondi o azioni insufficienti
+                                422 payload/chiave/prezzo non validi, prezzo stale, fondi o azioni insufficienti
                                 502 errori definitivi gRPC verso portfolio (diversi da INVALID_ARGUMENT)
 GET    /orders/{id}             Un ordine
 GET    /orders?user_id=         Ordini dell'identita' esatta dell'utente
@@ -175,6 +175,8 @@ def process(order: Order, db: Session) -> Order:
             return reject(order, db, "NO_PRICE")
         try:
             data = r.json()
+            if data.get("stale") is True:
+                return reject(order, db, "STALE_PRICE")
             price = Decimal(str(data["close"])).quantize(Q)
             price_date = date.fromisoformat(data["date"])
         except (KeyError, ValueError, InvalidOperation):
@@ -246,6 +248,7 @@ def _status_code_for_order(order: Order, created: bool) -> int:
         "REJECTED_INSUFFICIENT_CASH",
         "REJECTED_INSUFFICIENT_SHARES",
         "INVALID_PRICE",
+        "STALE_PRICE",
         "PORTFOLIO_RPC_INVALID_ARGUMENT",
     ):
         return 422

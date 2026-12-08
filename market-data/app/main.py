@@ -1,198 +1,88 @@
 """
 Microservizio market-data (porta 8002).
 
-POST   /watchlist                  Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; solo utenti ACTIVE)
-GET    /watchlist/{email}          Restituisce i simboli seguiti dall'account corrente dell'utente
-DELETE /watchlist/by-id/{user_id}  Elimina l'intera watchlist di un user_id (idempotente, uso interno)
+POST   /watchlist                        Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; solo utenti ACTIVE)
+GET    /watchlist/{email}                Restituisce i simboli seguiti dall'account corrente dell'utente
+DELETE /watchlist/by-id/{user_id}        Elimina l'intera watchlist di un user_id (idempotente, uso interno)
 DELETE /watchlist/by-id/{user_id}/{symbol} Rimuove un simbolo dalla watchlist
-GET    /watchlist/by-id/{user_id}  Restituisce la watchlist dell'identita' esatta
-GET    /prices/{symbol}/latest     Ultima chiusura OHLCV + data
-GET    /prices/{symbol}/history    Storico recente (default 30 giorni)
-GET    /prices/{symbol}/average    Media delle chiusure degli ultimi N giorni
-POST   /collect                    Avvia manualmente la raccolta giornaliera
+GET    /watchlist/by-id/{user_id}        Restituisce la watchlist dell'identita' esatta
+GET    /prices/{symbol}/latest           Ultima chiusura OHLCV + data + stale + ultima raccolta riuscita
+GET    /prices/{symbol}/history          Storico recente (default 30 giorni)
+GET    /prices/{symbol}/average          Media delle chiusure degli ultimi N giorni
+POST   /collect                          Avvia manualmente la raccolta giornaliera
+GET    /status                           Stato ultima raccolta, simboli non aggiornati e crediti usati
 GET    /health
 """
+from __future__ import annotations
+
 import asyncio
 import logging
-import os
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date as dt_date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
-import yfinance as yf
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import EmailStr
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
-from .database import SessionLocal, get_db, init_db
-from .models import DailyPrice, WatchlistItem, WatchlistLifecycle
+from . import database
+from .collector import PriceCollector
+from .config import Settings, load_settings
+from .database import dialect_insert, get_db, init_db
+from .models import CollectionRun, Price, SymbolState, WatchlistItem, WatchlistLifecycle
+from .rate_limiter import TokenBucket
 from .request_id import request_id_var, setup_logging
 from .schemas import (
     AveragePriceResponse,
+    CollectionRunSummary,
+    CreditUsageStatus,
+    LatestPriceResponse,
+    ManualCollectionResponse,
+    MarketDataStatusResponse,
     OHLCVResponse,
-    PriceCollectionResult,
-    PriceCollectionSummary,
+    OutdatedSymbolInfo,
     WatchlistRequest,
 )
+from .twelve_data import TwelveDataClient
 
 setup_logging()
 logger = logging.getLogger("market-data")
 
-USERS_SERVICE_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
-HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
-MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
-# Mantiene distinte le eccezioni del provider da uno storico vuoto.
-yf.config.debug.hide_exceptions = False
-
-scheduler = BackgroundScheduler(timezone="Europe/Rome")
-
-
-def fetch_and_store_prices(symbol: str, period: str = "5d") -> PriceCollectionResult:
-    """Scarica i dati OHLCV da yfinance e li salva con upsert idempotente su (symbol, date)."""
-    sym = symbol.upper().strip()
-    try:
-        hist = yf.Ticker(sym).history(period=period, interval="1d", auto_adjust=False)
-    except (
-        yf.exceptions.YFTickerMissingError,
-        yf.exceptions.YFPricesMissingError,
-        yf.exceptions.YFTzMissingError,
-    ) as exc:
-        logger.warning("Nessuno storico restituito per %s: %s", sym, type(exc).__name__)
-        return PriceCollectionResult(symbol=sym, status="NO_DATA")
-    except Exception as exc:
-        logger.error("Provider prezzi non disponibile per %s: %s", sym, type(exc).__name__)
-        return PriceCollectionResult(symbol=sym, status="PROVIDER_ERROR")
-
-    if hist is None or hist.empty:
-        logger.warning("Nessun dato restituito da yfinance per %s", sym)
-        return PriceCollectionResult(symbol=sym, status="NO_DATA")
-
-    rows_saved = 0
-    with SessionLocal() as db:
-        for idx, row in hist.iterrows():
-            values = {
-                "symbol": sym,
-                "date": idx.date(),
-                "open": float(row["Open"]),
-                "high": float(row["High"]),
-                "low": float(row["Low"]),
-                "close": float(row["Close"]),
-                "volume": int(row["Volume"]),
-            }
-            stmt = pg_insert(DailyPrice).values(**values).on_conflict_do_update(
-                index_elements=["symbol", "date"],
-                set_={k: values[k] for k in ("open", "high", "low", "close", "volume")},
-            )
-            db.execute(stmt)
-            rows_saved += 1
-        db.commit()
-
-    logger.info("Salvate/aggiornate %d righe per %s (period=%s)", rows_saved, sym, period)
-    return PriceCollectionResult(symbol=sym, status="UPDATED", rows_saved=rows_saved)
-
-
-def collect_all_watched_symbols() -> list[PriceCollectionResult]:
-    """Job giornaliero: raccoglie i prezzi di tutti i simboli unici presenti nelle watchlist."""
-    logger.info("Avvio raccolta giornaliera prezzi watchlist...")
-    with SessionLocal() as db:
-        symbols = db.execute(select(WatchlistItem.symbol).distinct()).scalars().all()
-
-    if not symbols:
-        logger.info("Nessun simbolo presente nelle watchlist.")
-        return []
-
-    results = [fetch_and_store_prices(sym, period="5d") for sym in symbols]
-    updated = sum(r.status == "UPDATED" for r in results)
-    no_data = sum(r.status == "NO_DATA" for r in results)
-    failures = [r.symbol for r in results if r.status == "PROVIDER_ERROR"]
-    if failures:
-        logger.error("Raccolta parziale: aggiornati=%d senza_dati=%d errori=%s", updated, no_data, ",".join(failures))
-    else:
-        logger.info("Raccolta completata: aggiornati=%d senza_dati=%d", updated, no_data)
-    return results
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    await asyncio.to_thread(init_db)
-    # NYSE chiude alle 16:00 NY (22:00 Italia) -> raccolta alle 22:15 Europe/Rome
-    scheduler.add_job(
-        collect_all_watched_symbols, "cron", hour=22, minute=15, id="daily_collection", replace_existing=True
-    )
-    scheduler.start()
-    logger.info("Scheduler avviato (raccolta giornaliera alle 22:15 Europe/Rome)")
-    yield
-    scheduler.shutdown()
-
-
-app = FastAPI(title="Servizio market-data", version="1.0.0", lifespan=lifespan)
-
-
-@app.middleware("http")
-async def request_id_middleware(request: Request, call_next):
-    rid = request.headers.get("X-Request-ID") or str(uuid.uuid4())
-    request_id_var.set(rid)
-    try:
-        response = await call_next(request)
-    except Exception:
-        logger.exception("Errore non gestito: %s %s", request.method, request.url.path)
-        response = JSONResponse({"detail": "Errore interno"}, status_code=500)
-    logger.info("%s %s -> %d", request.method, request.url.path, response.status_code)
-    response.headers["X-Request-ID"] = rid
-    return response
-
-
-async def db_unavailable(_request: Request, exc: Exception):
-    logger.error("Database non raggiungibile: %s", type(exc).__name__)
-    return JSONResponse({"detail": "Database non raggiungibile"}, status_code=503)
-
-
-app.add_exception_handler(OperationalError, db_unavailable)
-app.add_exception_handler(PoolTimeoutError, db_unavailable)
-
-
-_symbol_locks_guard = threading.Lock()
-_symbol_locks: dict[str, threading.Lock] = {}
-
-
-def _get_symbol_lock(sym: str) -> threading.Lock:
-    with _symbol_locks_guard:
-        lock = _symbol_locks.get(sym)
-        if lock is None:
-            lock = threading.Lock()
-            _symbol_locks[sym] = lock
-        return lock
-
-
-def _get_users(path: str) -> httpx.Response:
+def _get_users(settings: Settings, path: str) -> httpx.Response:
     """GET idempotente su users con retry su errori di rete o 5xx."""
     headers = {"X-Request-ID": request_id_var.get()}
     delay = 0.3
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, settings.max_attempts + 1):
         try:
-            resp = httpx.get(f"{USERS_SERVICE_URL}{path}", timeout=HTTP_TIMEOUT, headers=headers)
+            resp = httpx.get(
+                f"{settings.users_service_url}{path}",
+                timeout=settings.http_timeout,
+                headers=headers,
+            )
             if resp.status_code < 500:
                 return resp
             logger.warning("users ha risposto %s (tentativo %d)", resp.status_code, attempt)
         except httpx.HTTPError as exc:
             logger.warning("users non raggiungibile (tentativo %d): %s", attempt, type(exc).__name__)
-        if attempt < MAX_ATTEMPTS:
+        if attempt < settings.max_attempts:
             time.sleep(delay)
             delay *= 2
     raise HTTPException(status_code=503, detail="Servizio users temporaneamente non disponibile")
 
 
-def resolve_user(email: str) -> dict:
-    resp = _get_users(f"/users/{email}")
+def resolve_user(settings: Settings, email: str) -> dict:
+    resp = _get_users(settings, f"/users/{email}")
     if resp.status_code == 200:
         return resp.json()
     if resp.status_code == 404:
@@ -200,8 +90,8 @@ def resolve_user(email: str) -> dict:
     raise HTTPException(status_code=502, detail="Errore nella verifica utente")
 
 
-def get_user_by_id(user_id: str) -> dict | None:
-    resp = _get_users(f"/users/by-id/{user_id}")
+def get_user_by_id(settings: Settings, user_id: str) -> dict | None:
+    resp = _get_users(settings, f"/users/by-id/{user_id}")
     if resp.status_code == 200:
         return resp.json()
     if resp.status_code == 404:
@@ -211,7 +101,7 @@ def get_user_by_id(user_id: str) -> dict | None:
 
 def lock_watchlist_lifecycle(db: Session, user_id: str) -> WatchlistLifecycle:
     db.execute(
-        pg_insert(WatchlistLifecycle)
+        dialect_insert(db, WatchlistLifecycle)
         .values(user_id=user_id, status="OPEN")
         .on_conflict_do_nothing(index_elements=["user_id"])
     )
@@ -222,180 +112,504 @@ def lock_watchlist_lifecycle(db: Session, user_id: str) -> WatchlistLifecycle:
     ).scalar_one()
 
 
-@app.get("/health")
-def health(db: Session = Depends(get_db)):
-    db.execute(text("SELECT 1"))
-    return {"status": "ok"}
-
-
-@app.post(
-    "/watchlist",
-    status_code=status.HTTP_201_CREATED,
-    responses={status.HTTP_200_OK: {"description": "Simbolo gia' presente nella watchlist"}},
-)
-def add_to_watchlist(item: WatchlistRequest, response: Response, db: Session = Depends(get_db)):
-    email = item.user_email.lower().strip()
-    sym = item.symbol.upper().strip()
-    user_id = item.user_id.strip()
-
-    user = get_user_by_id(user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="Utente non trovato")
-    if user["email"].strip().lower() != email:
-        raise HTTPException(status_code=409, detail="user_id non corrisponde all'email")
-    if user["status"] != "ACTIVE":
-        raise HTTPException(
-            status_code=403,
-            detail="Account in fase di cancellazione: impossibile modificare la watchlist",
-        )
-
-    existing_count = db.execute(
-        select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
-    ).scalar()
-
-    if existing_count == 0:
-        with _get_symbol_lock(sym):
-            existing_count = db.execute(
-                select(func.count()).select_from(DailyPrice).where(DailyPrice.symbol == sym)
-            ).scalar()
-            if existing_count == 0:
-                collection = fetch_and_store_prices(sym, period="1mo")
-                if collection.status == "PROVIDER_ERROR":
-                    raise HTTPException(status_code=503, detail="Provider prezzi temporaneamente non disponibile")
-                if collection.status == "NO_DATA":
-                    raise HTTPException(status_code=404, detail=f"Nessuno storico disponibile per '{sym}'")
-
-    lifecycle = lock_watchlist_lifecycle(db, user_id)
-    if lifecycle.status != "OPEN":
-        db.rollback()
-        raise HTTPException(status_code=403, detail="Watchlist chiusa per questo account")
-
-    latest_user = get_user_by_id(user_id)
-    if latest_user is None or latest_user.get("status") != "ACTIVE":
-        db.rollback()
-        raise HTTPException(status_code=403, detail="Account in fase di cancellazione")
-
-    stmt = (
-        pg_insert(WatchlistItem)
-        .values(user_id=user_id, symbol=sym)
-        .on_conflict_do_nothing()
-        .returning(WatchlistItem.symbol)
+def _to_run_summary(run: CollectionRun) -> CollectionRunSummary:
+    return CollectionRunSummary(
+        run_id=run.id,
+        trigger=run.trigger,
+        status=run.status,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        collected_symbols=list(run.collected_symbols or []),
+        missing_symbols=list(run.missing_symbols or []),
+        credits_used=run.credits_used,
+        error_summary=run.error_summary,
     )
-    inserted = db.execute(stmt).scalar_one_or_none() is not None
-    db.commit()
-
-    if not inserted:
-        response.status_code = status.HTTP_200_OK
-        return {"user_id": user_id, "user_email": email, "symbol": sym, "status": "already_following"}
-    return {"user_id": user_id, "user_email": email, "symbol": sym, "status": "added"}
 
 
-@app.delete("/watchlist/by-id/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_user_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
-    lifecycle = lock_watchlist_lifecycle(db, user_id)
-    lifecycle.status = "CLOSED"
-    db.execute(delete(WatchlistItem).where(WatchlistItem.user_id == user_id))
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@app.get("/watchlist/by-id/{user_id}")
-def get_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
-    user = get_user_by_id(user_id)
-    if user is None or user.get("status") == "DELETED":
-        raise HTTPException(status_code=404, detail="Utente non trovato")
-    symbols = db.execute(
-        select(WatchlistItem.symbol).where(WatchlistItem.user_id == user_id)
-    ).scalars().all()
-    return {"user_id": user_id, "user_email": user["email"], "symbols": list(symbols)}
-
-
-@app.get("/watchlist/{email}")
-def get_watchlist(email: EmailStr, db: Session = Depends(get_db)):
-    email_clean = email.lower().strip()
-    user = resolve_user(email_clean)
-    symbols = db.execute(
-        select(WatchlistItem.symbol).where(WatchlistItem.user_id == user["id"])
-    ).scalars().all()
-    return {"user_id": user["id"], "user_email": email_clean, "symbols": list(symbols)}
-
-
-@app.delete("/watchlist/by-id/{user_id}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_from_watchlist_by_id(user_id: str, symbol: str, db: Session = Depends(get_db)):
-    lifecycle = lock_watchlist_lifecycle(db, user_id)
-    if lifecycle.status == "CLOSED":
-        db.rollback()
-        raise HTTPException(status_code=404, detail="Watchlist non trovata")
-    res = db.execute(
-        delete(WatchlistItem).where(
-            WatchlistItem.user_id == user_id,
-            WatchlistItem.symbol == symbol.upper().strip(),
-        )
-    )
-    db.commit()
-    if res.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@app.get("/prices/{symbol}/latest", response_model=OHLCVResponse)
-def get_latest_price(symbol: str, db: Session = Depends(get_db)):
-    sym = symbol.upper().strip()
-    row = db.execute(
-        select(DailyPrice).where(DailyPrice.symbol == sym).order_by(DailyPrice.date.desc()).limit(1)
+def _compute_staleness(
+    db: Session,
+    symbol: str,
+    symbol_date: dt_date,
+) -> tuple[bool, datetime | None]:
+    global_max_date = db.execute(select(func.max(Price.date))).scalar_one_or_none()
+    latest_completed = db.execute(
+        select(CollectionRun)
+        .where(CollectionRun.status != "in_progress")
+        .order_by(CollectionRun.started_at.desc())
+        .limit(1)
     ).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
-    return row
+    last_success = db.execute(
+        select(CollectionRun)
+        .where(CollectionRun.status == "success")
+        .order_by(CollectionRun.started_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    sym_state = db.get(SymbolState, symbol)
 
-
-@app.get("/prices/{symbol}/history", response_model=list[OHLCVResponse])
-def get_price_history(
-    symbol: str,
-    days: int = Query(30, gt=0, le=365, description="Numero di giornate storiche da restituire"),
-    db: Session = Depends(get_db),
-):
-    sym = symbol.upper().strip()
-    rows = db.execute(
-        select(DailyPrice).where(DailyPrice.symbol == sym).order_by(DailyPrice.date.desc()).limit(days)
-    ).scalars().all()
-    if not rows:
-        raise HTTPException(status_code=404, detail=f"Nessun dato storico disponibile per {sym}")
-    return rows
-
-
-@app.get("/prices/{symbol}/average", response_model=AveragePriceResponse)
-def get_average_close(
-    symbol: str,
-    days: int = Query(..., gt=0, le=365, description="Numero N di giorni di borsa"),
-    db: Session = Depends(get_db),
-):
-    sym = symbol.upper().strip()
-    closes = db.execute(
-        select(DailyPrice.close).where(DailyPrice.symbol == sym).order_by(DailyPrice.date.desc()).limit(days)
-    ).scalars().all()
-    if not closes:
-        raise HTTPException(status_code=404, detail=f"Nessun dato storico disponibile per {sym}")
-    avg = sum(closes) / len(closes)
-    return AveragePriceResponse(
-        symbol=sym,
-        days_requested=days,
-        days_used=len(closes),
-        average_close=round(avg, 4),
+    last_successful_collection = (
+        (last_success.finished_at or last_success.started_at) if last_success is not None else None
     )
 
+    is_stale = False
+    if global_max_date is not None and symbol_date < global_max_date:
+        is_stale = True
+    if latest_completed is not None and latest_completed.status != "success":
+        is_stale = True
+    if sym_state is not None and sym_state.status != "ok":
+        is_stale = True
 
-@app.post(
-    "/collect",
-    response_model=PriceCollectionSummary,
-    responses={status.HTTP_207_MULTI_STATUS: {"model": PriceCollectionSummary}},
-)
-def trigger_manual_collection(response: Response):
-    results = collect_all_watched_symbols()
-    has_failures = any(r.status == "PROVIDER_ERROR" for r in results)
-    if has_failures:
-        response.status_code = status.HTTP_207_MULTI_STATUS
-    return PriceCollectionSummary(
-        status="PARTIAL_FAILURE" if has_failures else "COMPLETED",
-        results=results,
+    return is_stale, last_successful_collection
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    session_factory: sessionmaker[Session] | None = None,
+    td_client: TwelveDataClient | None = None,
+    run_init_db: bool = True,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        active_settings = settings or load_settings(require_api_key=True)
+        if run_init_db:
+            await asyncio.to_thread(init_db)
+
+        active_session_factory = session_factory or database.SessionLocal
+        active_td_client = td_client or TwelveDataClient(
+            active_settings,
+            rate_limiter=TokenBucket(capacity=active_settings.twelve_data_credits_per_minute),
+        )
+        collector = PriceCollector(active_settings, active_session_factory, active_td_client)
+
+        app_instance.state.settings = active_settings
+        app_instance.state.collector = collector
+
+        scheduler: BackgroundScheduler | None = None
+        if active_settings.enable_scheduler:
+            scheduler = BackgroundScheduler(timezone=ZoneInfo(active_settings.market_timezone))
+            scheduler.add_job(
+                collector.run_collection,
+                "cron",
+                hour=active_settings.collection_hour,
+                minute=active_settings.collection_minute,
+                kwargs={"trigger": "scheduled_primary"},
+                id="daily_collection",
+                replace_existing=True,
+            )
+            scheduler.add_job(
+                collector.run_retry_if_needed,
+                "cron",
+                hour=active_settings.retry_collection_hour,
+                minute=active_settings.retry_collection_minute,
+                id="retry_collection",
+                replace_existing=True,
+            )
+            scheduler.start()
+            logger.info(
+                "Scheduler avviato (%02d:%02d e retry %02d:%02d %s)",
+                active_settings.collection_hour,
+                active_settings.collection_minute,
+                active_settings.retry_collection_hour,
+                active_settings.retry_collection_minute,
+                active_settings.market_timezone,
+            )
+
+            if collector.should_run_startup_recovery():
+                logger.info("Avvio raccolta di recupero allo startup")
+                threading.Thread(
+                    target=collector.run_collection,
+                    kwargs={"trigger": "startup_recovery"},
+                    daemon=True,
+                    name="startup-recovery",
+                ).start()
+
+        try:
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.shutdown(wait=False)
+            collector.shutdown()
+
+    application = FastAPI(title="Servizio market-data", version="2.0.0", lifespan=lifespan)
+
+    @application.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        rid = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        token = request_id_var.set(rid)
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("Errore non gestito: %s %s", request.method, request.url.path)
+            response = JSONResponse({"detail": "Errore interno"}, status_code=500)
+        finally:
+            logger.info("%s %s -> %d", request.method, request.url.path, response.status_code)
+            response.headers["X-Request-ID"] = rid
+            request_id_var.reset(token)
+        return response
+
+    async def db_unavailable(_request: Request, exc: Exception):
+        logger.error("Database non raggiungibile: %s", type(exc).__name__)
+        return JSONResponse({"detail": "Database non raggiungibile"}, status_code=503)
+
+    application.add_exception_handler(OperationalError, db_unavailable)
+    application.add_exception_handler(PoolTimeoutError, db_unavailable)
+
+    def get_settings_dep(request: Request) -> Settings:
+        return request.app.state.settings
+
+    def get_collector_dep(request: Request) -> PriceCollector:
+        return request.app.state.collector
+
+    @application.get("/health")
+    def health(db: Session = Depends(get_db)):
+        db.execute(text("SELECT 1"))
+        return {"status": "ok"}
+
+    @application.post(
+        "/watchlist",
+        status_code=status.HTTP_201_CREATED,
+        responses={status.HTTP_200_OK: {"description": "Simbolo gia' presente nella watchlist"}},
     )
+    def add_to_watchlist(
+        item: WatchlistRequest,
+        response: Response,
+        db: Session = Depends(get_db),
+        cfg: Settings = Depends(get_settings_dep),
+        collector: PriceCollector = Depends(get_collector_dep),
+    ):
+        email = item.user_email.lower().strip()
+        sym = item.symbol.upper().strip()
+        user_id = item.user_id.strip()
+
+        user = get_user_by_id(cfg, user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="Utente non trovato")
+        if user["email"].strip().lower() != email:
+            raise HTTPException(status_code=409, detail="user_id non corrisponde all'email")
+        if user["status"] != "ACTIVE":
+            raise HTTPException(
+                status_code=403,
+                detail="Account in fase di cancellazione: impossibile modificare la watchlist",
+            )
+
+        lifecycle = lock_watchlist_lifecycle(db, user_id)
+        if lifecycle.status != "OPEN":
+            db.rollback()
+            raise HTTPException(status_code=403, detail="Watchlist chiusa per questo account")
+
+        latest_user = get_user_by_id(cfg, user_id)
+        if latest_user is None or latest_user.get("status") != "ACTIVE":
+            db.rollback()
+            raise HTTPException(status_code=403, detail="Account in fase di cancellazione")
+
+        already_user_following = (
+            db.execute(
+                select(WatchlistItem).where(
+                    WatchlistItem.user_id == user_id,
+                    WatchlistItem.symbol == sym,
+                )
+            ).scalar_one_or_none()
+            is not None
+        )
+        if already_user_following:
+            db.commit()
+            response.status_code = status.HTTP_200_OK
+            return {
+                "user_id": user_id,
+                "user_email": email,
+                "symbol": sym,
+                "status": "already_following",
+            }
+
+        already_watched_globally = (
+            db.execute(
+                select(func.count()).select_from(WatchlistItem).where(WatchlistItem.symbol == sym)
+            ).scalar_one()
+            > 0
+        )
+
+        trigger_async_history = False
+        symbol_status = "ok"
+
+        if already_watched_globally:
+            # Simbolo gia' presente nelle watchlist di altri utenti: nessun costo in crediti.
+            existing_state = db.get(SymbolState, sym)
+            if existing_state is not None:
+                symbol_status = existing_state.status
+        else:
+            # Controllo di ammissione sul budget giornaliero della raccolta
+            active_distinct = collector.count_active_watched_symbols(db)
+            projected_cost = (active_distinct + 1) * cfg.twelve_data_time_series_credit_cost
+            if projected_cost > cfg.daily_collection_budget:
+                db.rollback()
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Impossibile aggiungere '{sym}': la raccolta giornaliera richiederebbe "
+                        f"{projected_cost} crediti superando il budget disponibile "
+                        f"({cfg.daily_collection_budget}, riserva={cfg.twelve_data_daily_reserve})"
+                    ),
+                )
+
+            existing_state = db.get(SymbolState, sym)
+            if existing_state is not None and existing_state.status == "ok":
+                symbol_status = "ok"
+            else:
+                symbol_status = "pending_history"
+                db.execute(
+                    dialect_insert(db, SymbolState)
+                    .values(symbol=sym, status="pending_history", last_error=None)
+                    .on_conflict_do_update(
+                        index_elements=["symbol"],
+                        set_={"status": "pending_history", "last_error": None},
+                    )
+                )
+                trigger_async_history = True
+
+        stmt = (
+            dialect_insert(db, WatchlistItem)
+            .values(user_id=user_id, symbol=sym)
+            .on_conflict_do_nothing(index_elements=["user_id", "symbol"])
+        )
+        db.execute(stmt)
+        db.commit()
+
+        if trigger_async_history:
+            collector.enqueue_initial_history(sym)
+
+        return {
+            "user_id": user_id,
+            "user_email": email,
+            "symbol": sym,
+            "status": "added",
+            "symbol_status": symbol_status,
+        }
+
+    @application.delete("/watchlist/by-id/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def remove_user_watchlist_by_id(user_id: str, db: Session = Depends(get_db)):
+        lifecycle = lock_watchlist_lifecycle(db, user_id)
+        lifecycle.status = "CLOSED"
+        db.execute(delete(WatchlistItem).where(WatchlistItem.user_id == user_id))
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @application.get("/watchlist/by-id/{user_id}")
+    def get_watchlist_by_id(
+        user_id: str,
+        db: Session = Depends(get_db),
+        cfg: Settings = Depends(get_settings_dep),
+    ):
+        user = get_user_by_id(cfg, user_id)
+        if user is None or user.get("status") == "DELETED":
+            raise HTTPException(status_code=404, detail="Utente non trovato")
+        symbols = db.execute(
+            select(WatchlistItem.symbol).where(WatchlistItem.user_id == user_id)
+        ).scalars().all()
+        return {"user_id": user_id, "user_email": user["email"], "symbols": list(symbols)}
+
+    @application.get("/watchlist/{email}")
+    def get_watchlist(
+        email: EmailStr,
+        db: Session = Depends(get_db),
+        cfg: Settings = Depends(get_settings_dep),
+    ):
+        email_clean = email.lower().strip()
+        user = resolve_user(cfg, email_clean)
+        symbols = db.execute(
+            select(WatchlistItem.symbol).where(WatchlistItem.user_id == user["id"])
+        ).scalars().all()
+        return {"user_id": user["id"], "user_email": email_clean, "symbols": list(symbols)}
+
+    @application.delete("/watchlist/by-id/{user_id}/{symbol}", status_code=status.HTTP_204_NO_CONTENT)
+    def remove_from_watchlist_by_id(user_id: str, symbol: str, db: Session = Depends(get_db)):
+        lifecycle = lock_watchlist_lifecycle(db, user_id)
+        if lifecycle.status == "CLOSED":
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Watchlist non trovata")
+        res = db.execute(
+            delete(WatchlistItem).where(
+                WatchlistItem.user_id == user_id,
+                WatchlistItem.symbol == symbol.upper().strip(),
+            )
+        )
+        db.commit()
+        if res.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @application.get("/prices/{symbol}/latest", response_model=LatestPriceResponse)
+    def get_latest_price(symbol: str, db: Session = Depends(get_db)):
+        sym = symbol.upper().strip()
+        row = db.execute(
+            select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
+        stale, last_success_at = _compute_staleness(db, sym, row.date)
+        return LatestPriceResponse(
+            symbol=row.symbol,
+            date=row.date,
+            open=row.open,
+            high=row.high,
+            low=row.low,
+            close=row.close,
+            volume=row.volume,
+            stale=stale,
+            last_successful_collection=last_success_at,
+        )
+
+    @application.get("/prices/{symbol}/history", response_model=list[OHLCVResponse])
+    def get_price_history(
+        symbol: str,
+        days: int = Query(30, gt=0, le=365, description="Numero di giornate storiche da restituire"),
+        db: Session = Depends(get_db),
+    ):
+        sym = symbol.upper().strip()
+        rows = db.execute(
+            select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(days)
+        ).scalars().all()
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Nessun dato storico disponibile per {sym}")
+        return rows
+
+    @application.get("/prices/{symbol}/average", response_model=AveragePriceResponse)
+    def get_average_close(
+        symbol: str,
+        days: int = Query(..., gt=0, le=365, description="Numero N di giorni di borsa"),
+        db: Session = Depends(get_db),
+    ):
+        sym = symbol.upper().strip()
+        closes = db.execute(
+            select(Price.close).where(Price.symbol == sym).order_by(Price.date.desc()).limit(days)
+        ).scalars().all()
+        if not closes:
+            raise HTTPException(status_code=404, detail=f"Nessun dato storico disponibile per {sym}")
+        avg = sum(closes) / len(closes)
+        return AveragePriceResponse(
+            symbol=sym,
+            days_requested=days,
+            days_used=len(closes),
+            average_close=round(avg, 4),
+        )
+
+    @application.post(
+        "/collect",
+        response_model=ManualCollectionResponse,
+        responses={
+            status.HTTP_207_MULTI_STATUS: {"model": ManualCollectionResponse},
+            status.HTTP_409_CONFLICT: {"description": "Raccolta gia' in corso"},
+        },
+    )
+    def trigger_manual_collection(
+        response: Response,
+        collector: PriceCollector = Depends(get_collector_dep),
+    ):
+        run = collector.run_collection(trigger="manual")
+        if run is None:
+            raise HTTPException(status_code=409, detail="Raccolta gia' in corso")
+        if run.status == "success":
+            summary_status = "COMPLETED"
+        elif run.status == "partial":
+            summary_status = "PARTIAL_FAILURE"
+            response.status_code = status.HTTP_207_MULTI_STATUS
+        else:
+            summary_status = "FAILED"
+            response.status_code = status.HTTP_207_MULTI_STATUS
+        return ManualCollectionResponse(status=summary_status, run=_to_run_summary(run))
+
+    @application.get("/status", response_model=MarketDataStatusResponse)
+    def get_status(
+        db: Session = Depends(get_db),
+        cfg: Settings = Depends(get_settings_dep),
+        collector: PriceCollector = Depends(get_collector_dep),
+    ):
+        last_run = db.execute(
+            select(CollectionRun).order_by(CollectionRun.started_at.desc()).limit(1)
+        ).scalar_one_or_none()
+        latest_completed = db.execute(
+            select(CollectionRun)
+            .where(CollectionRun.status != "in_progress")
+            .order_by(CollectionRun.started_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        last_success = db.execute(
+            select(CollectionRun)
+            .where(CollectionRun.status == "success")
+            .order_by(CollectionRun.started_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_market_date = db.execute(select(func.max(Price.date))).scalar_one_or_none()
+
+        watched_symbols = set(db.execute(select(WatchlistItem.symbol).distinct()).scalars().all())
+        states = {st.symbol: st for st in db.execute(select(SymbolState)).scalars().all()}
+        all_symbols = sorted(watched_symbols | set(states.keys()))
+
+        outdated: list[OutdatedSymbolInfo] = []
+        last_run_failed = latest_completed is not None and latest_completed.status != "success"
+
+        for sym in all_symbols:
+            st = states.get(sym)
+            if st is None:
+                if sym in watched_symbols:
+                    outdated.append(
+                        OutdatedSymbolInfo(
+                            symbol=sym,
+                            status="pending_history",
+                            reason="pending_history",
+                        )
+                    )
+                continue
+
+            reason: str | None = None
+            if st.status == "invalid":
+                reason = "invalid"
+            elif st.status == "pending_history":
+                reason = "pending_history"
+            elif latest_market_date is not None and (
+                st.last_saved_date is None or st.last_saved_date < latest_market_date
+            ):
+                reason = "behind_latest_date"
+            elif last_run_failed and sym in watched_symbols:
+                reason = "last_collection_failed"
+
+            if reason is not None:
+                outdated.append(
+                    OutdatedSymbolInfo(
+                        symbol=sym,
+                        status=st.status,
+                        last_saved_date=st.last_saved_date,
+                        last_attempt_at=st.last_attempt_at,
+                        last_error=st.last_error,
+                        reason=reason,
+                    )
+                )
+
+        quota_date = collector.current_quota_date()
+        credits_used = collector.get_credits_used_today(db)
+        collection_budget = cfg.daily_collection_budget
+        credit_status = CreditUsageStatus(
+            quota_date=quota_date,
+            credits_used=credits_used,
+            daily_limit=cfg.twelve_data_credits_per_day,
+            daily_reserve=cfg.twelve_data_daily_reserve,
+            collection_budget=collection_budget,
+            collection_budget_remaining=max(0, collection_budget - credits_used),
+            total_remaining=max(0, cfg.twelve_data_credits_per_day - credits_used),
+        )
+
+        return MarketDataStatusResponse(
+            last_run=_to_run_summary(last_run) if last_run is not None else None,
+            last_successful_collection=(
+                (last_success.finished_at or last_success.started_at)
+                if last_success is not None
+                else None
+            ),
+            latest_market_date=latest_market_date,
+            outdated_symbols=outdated,
+            credit_usage=credit_status,
+        )
+
+    return application
+
+
+app = create_app()

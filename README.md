@@ -7,14 +7,15 @@ Piattaforma a microservizi per la raccolta di prezzi giornalieri OHLCV e la simu
 | Servizio | Porte | Database | Descrizione |
 |---|---|---|---|
 | `users` | `8001` (REST) | `db-users` | Registrazione, verifica esistenza e cancellazione utenti |
-| `market-data` | `8002` (REST) | `db-market-data` | Watchlist utenti, raccolta giornaliera OHLCV (Yahoo Finance) e query prezzi |
+| `market-data` | `8002` (REST) | `db-market-data` | Watchlist utenti, raccolta giornaliera OHLCV (Twelve Data) e query prezzi |
 | `portfolio` | `8003` (REST), `50051` (gRPC) | `db-portfolio` | Apertura/consultazione portafoglio e applicazione ordini (`ApplyOrder` gRPC) |
 | `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), lettura prezzo, esecuzione/rifiuto |
 
 ## Avvio rapido
 
 ```bash
-cp .env.example .env   # opzionale: compose.yaml ha gia' valori di default
+cp .env.example .env
+# Imposta TWELVE_DATA_API_KEY in .env (obbligatoria per market-data)
 docker compose up --build
 ```
 
@@ -61,4 +62,52 @@ curl -X DELETE "http://localhost:8001/users/by-id/<USER_ID>"
 curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d '{"email":"mario@example.com"}'
 ```
 
-> **Nota sullo schema DB**: dopo aggiornamenti ai modelli di tabella, ricostruire i volumi con `docker compose down -v && docker compose up --build`.
+> **Nota sullo schema DB**: `market-data` applica automaticamente le migrazioni Alembic all'avvio. Se modifichi manualmente lo schema degli altri servizi o vuoi ripartire da zero, usa `docker compose down -v && docker compose up --build`.
+
+## Servizio `market-data` (Twelve Data): variabili d'ambiente ed endpoint
+
+`market-data` utilizza l'endpoint `GET /time_series` di Twelve Data con intervallo `1day` e fuso `America/New_York`. Se `TWELVE_DATA_API_KEY` manca o e' vuota, il servizio termina immediatamente all'avvio (fail fast).
+
+### Variabili d'ambiente (`market-data`)
+
+| Variabile | Default | Descrizione |
+|---|---|---|
+| `TWELVE_DATA_API_KEY` | *(obbligatoria)* | API key Twelve Data (mai salvata nel codice o nel repository) |
+| `TWELVE_DATA_BASE_URL` | `https://api.twelvedata.com` | Base URL API Twelve Data |
+| `TWELVE_DATA_TIMEOUT` | `10` | Timeout esplicito (secondi) su ogni richiesta HTTP a Twelve Data |
+| `TWELVE_DATA_CREDITS_PER_MINUTE` | `8` | Limite piano gratuito (8 crediti/minuto) per il token bucket client-side |
+| `TWELVE_DATA_CREDITS_PER_DAY` | `800` | Limite piano gratuito (800 crediti/giorno, reset a `00:00 UTC`) |
+| `TWELVE_DATA_TIME_SERIES_CREDIT_COST` | `1` | Costo in crediti per simbolo su `/time_series` (batch `N` simboli = `N` crediti) |
+| `TWELVE_DATA_DAILY_RESERVE` | `50` | Riserva giornaliera esclusa dalla raccolta pianificata, riservata a retry e storici iniziali |
+| `TWELVE_DATA_QUOTA_TIMEZONE` | `UTC` | Fuso orario di reset del contatore giornaliero `credit_usage` |
+| `TWELVE_DATA_MAX_BATCH_SIZE` | `8` | Numero massimo di simboli per chiamata batch (limitato a `<= TWELVE_DATA_CREDITS_PER_MINUTE`) |
+| `TWELVE_DATA_MAX_RETRIES` | `3` | Tentativi massimi su errori `5xx`, timeout o errori di rete (backoff esponenziale + jitter) |
+| `TWELVE_DATA_RETRY_BASE_DELAY` | `1` | Attesa base (secondi) per backoff esponenziale |
+| `TWELVE_DATA_RETRY_MAX_DELAY` | `30` | Attesa massima (secondi) tra un retry e il successivo |
+| `TWELVE_DATA_RATE_LIMIT_WAIT_SECONDS` | `61` | Attesa (secondi) in caso di `429` per superamento del limite al minuto |
+| `TWELVE_DATA_HISTORY_DAYS` | `30` | Giorni di storico iniziale scaricati in modo asincrono per un nuovo simbolo |
+| `MARKET_TIMEZONE` | `America/New_York` | Fuso orario di borsa per date e pianificazione |
+| `COLLECTION_HOUR` / `COLLECTION_MINUTE` | `17` / `0` | Orario raccolta giornaliera primaria (`America/New_York`) |
+| `RETRY_COLLECTION_HOUR` / `RETRY_COLLECTION_MINUTE` | `20` / `0` | Secondo tentativo giornaliero, eseguito solo se la raccolta precedente non ha completato tutti i simboli |
+| `ENABLE_SCHEDULER` | `true` | Abilita APScheduler e la raccolta di recupero allo startup |
+
+### Endpoint principali (`market-data`, porta `8002`)
+
+| Metodo e Path | Descrizione |
+|---|---|
+| `POST /watchlist` | Aggiunge un simbolo alla watchlist (`201` immediato, `pending_history` + recupero 30g asincrono se nuovo; `0` crediti se gia' seguito da altri utenti; `422` se il budget giornaliero verrebbe superato) |
+| `GET /watchlist/{email}` / `GET /watchlist/by-id/{user_id}` | Restituisce i simboli seguiti dall'utente |
+| `DELETE /watchlist/by-id/{user_id}` / `/{symbol}` | Rimuove la watchlist o un singolo simbolo |
+| `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `stale` (`true` se indietro rispetto alla data piu' recente raccolta o se l'ultima raccolta non e' riuscita) e `last_successful_collection`. `orders` rifiuta gli ordini (`422 STALE_PRICE`) quando `stale=true` |
+| `GET /prices/{symbol}/history?days=30` | Storico giornaliero recente |
+| `GET /prices/{symbol}/average?days=N` | Media delle ultime `N` chiusure |
+| `POST /collect` | Avvia manualmente la raccolta con backfill (`200` se `success`, `207` se `partial`/`failed`, `409` se una raccolta e' gia' in corso) |
+| `GET /status` | Restituisce esito dell'ultima esecuzione (`last_run`), simboli non aggiornati (`outdated_symbols`) e crediti usati nella giornata (`credit_usage`) |
+| `GET /health` | Readiness check con query al database |
+
+### Test locali (con mock Twelve Data)
+
+```bash
+cd market-data
+.\.venv\Scripts\pytest.exe -v tests/test_market_data.py
+```
