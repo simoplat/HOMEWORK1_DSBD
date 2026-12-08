@@ -32,6 +32,7 @@ PAGE = """<!doctype html>
     .panel { margin: 12px 0; padding: 16px; border: 1px solid #dfe3e8; border-radius: 8px; background: #fff; }
     h2 { margin: 0 0 12px; font-size: 1rem; }
     .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; }
+    .watchlist-controls + .watchlist-controls { margin-top: 9px; }
     .order-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 9px; }
     .order-row + .order-row { margin-top: 9px; }
     .order-title { align-self: center; padding-bottom: 8px; color: #344054; }
@@ -80,21 +81,21 @@ PAGE = """<!doctype html>
 
   <section class="panel">
     <h2>Watchlist e prezzi</h2>
-    <div class="controls">
+    <div class="controls watchlist-controls">
+      <button id="get-watchlist" class="secondary">Watchlist</button>
+    </div>
+    <div class="controls watchlist-controls">
       <label>Simbolo
         <input id="symbol" value="AAPL" maxlength="16">
       </label>
       <button id="add-watchlist">Segui</button>
       <button id="remove-watchlist" class="secondary">Rimuovi</button>
-      <button id="get-watchlist" class="secondary">Watchlist</button>
       <button id="latest-price" class="secondary">Ultimo prezzo</button>
       <button id="history-price" class="secondary">Storico 30g</button>
       <label>N giorni
         <input id="days" type="number" value="5" min="1" max="365">
       </label>
       <button id="avg-price" class="secondary">Media</button>
-      <button id="collect">Raccogli (/collect)</button>
-      <button id="market-status" class="secondary">Stato (/status)</button>
     </div>
   </section>
 
@@ -130,6 +131,13 @@ PAGE = """<!doctype html>
     </div>
     <div class="controls" style="margin-top: 9px;">
       <button id="list-orders" class="secondary">Ordini utente</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Stato Raccolta</h2>
+    <div class="controls">
+      <button id="market-status" class="secondary">Stato (/status)</button>
     </div>
   </section>
 
@@ -183,7 +191,7 @@ PAGE = """<!doctype html>
       output.prepend(entry);
     }
 
-    async function callApi(method, path, body = null, headers = {}) {
+    async function callApi(method, path, body = null, headers = {}, display = true) {
       const requestId = crypto.randomUUID();
       const requestHeaders = { "X-Request-ID": requestId, ...headers };
       const options = { method, headers: requestHeaders };
@@ -201,11 +209,15 @@ PAGE = """<!doctype html>
           formatted = raw ? JSON.stringify(data, null, 2) : "(vuoto)";
         } catch (_) {}
         const responseId = response.headers.get("X-Request-ID") || requestId;
-        showResult(`${method} /${path} -> ${response.status} (rid=${responseId})`, formatted);
+        if (display) {
+          showResult(`${method} /${path} -> ${response.status} (rid=${responseId})`, formatted);
+        }
         return { status: response.status, data };
       } catch (error) {
-        showResult(`${method} /${path} -> ERRORE`, error.message);
-        return null;
+        if (display) {
+          showResult(`${method} /${path} -> ERRORE`, error.message);
+        }
+        return { status: 0, data: { detail: error.message } };
       }
     }
 
@@ -262,10 +274,42 @@ PAGE = """<!doctype html>
       }
       callApi("DELETE", `market/watchlist/by-id/${encodeURIComponent(userId)}/${symbol()}`);
     };
-    document.querySelector("#get-watchlist").onclick = () => {
+    document.querySelector("#get-watchlist").onclick = async () => {
       const userId = requireUserId();
       if (!userId) return;
-      return callApi("GET", `market/watchlist/by-id/${encodeURIComponent(userId)}`);
+      const path = `market/watchlist/by-id/${encodeURIComponent(userId)}`;
+      const result = await callApi("GET", path, null, {}, false);
+      if (result.status !== 200) {
+        showResult(`GET /${path} -> ${result.status || "ERRORE"}`, JSON.stringify(result.data, null, 2));
+        return;
+      }
+
+      const symbols = result.data?.symbols;
+      if (!Array.isArray(symbols)) {
+        showResult(`GET /${path} -> ERRORE`, "La risposta non contiene una lista di simboli valida");
+        return;
+      }
+      if (symbols.length === 0) {
+        showResult("Watchlist", "Nessun titolo seguito");
+        return;
+      }
+
+      const entries = await Promise.all(symbols.map(async ticker => {
+        const pricePath = `market/prices/${encodeURIComponent(ticker)}/latest`;
+        const priceResult = await callApi("GET", pricePath, null, {}, false);
+        if (priceResult.status !== 200) {
+          return {
+            symbol: ticker,
+            errore: priceResult.data?.detail || `HTTP ${priceResult.status}`
+          };
+        }
+        return {
+          symbol: ticker,
+          ultimo_prezzo: priceResult.data.close,
+          data: priceResult.data.date
+        };
+      }));
+      showResult("Watchlist - ultimo prezzo e data", JSON.stringify(entries, null, 2));
     };
     document.querySelector("#latest-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/latest`);
@@ -273,9 +317,7 @@ PAGE = """<!doctype html>
       callApi("GET", `market/prices/${symbol()}/history?days=30`);
     document.querySelector("#avg-price").onclick = () =>
       callApi("GET", `market/prices/${symbol()}/average?days=${encodeURIComponent(document.querySelector("#days").value.trim())}`);
-    document.querySelector("#collect").onclick = () => callApi("POST", "market/collect");
     document.querySelector("#market-status").onclick = () => callApi("GET", "market/status");
-
     function validateQuantity(quantityValue) {
       const quantity = Number(quantityValue);
       if (!Number.isInteger(quantity) || quantity <= 0) {

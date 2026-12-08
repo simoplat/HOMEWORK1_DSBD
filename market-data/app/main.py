@@ -1,7 +1,7 @@
 """
 Microservizio market-data (porta 8002).
 
-POST   /watchlist                        Aggiunge un simbolo alla watchlist (201 se nuovo, 200 se gia' seguito; solo utenti ACTIVE)
+POST   /watchlist                        Verifica il simbolo prima di aggiungerlo (201 se valido, 200 se gia' seguito; solo utenti ACTIVE)
 GET    /watchlist/{email}                Restituisce i simboli seguiti dall'account corrente dell'utente
 DELETE /watchlist/by-id/{user_id}        Elimina l'intera watchlist di un user_id (idempotente, uso interno)
 DELETE /watchlist/by-id/{user_id}/{symbol} Rimuove un simbolo dalla watchlist
@@ -328,15 +328,12 @@ def create_app(
             > 0
         )
 
-        trigger_async_history = False
-        symbol_status = "ok"
+        existing_state = db.get(SymbolState, sym)
+        if existing_state is not None and existing_state.status == "invalid":
+            db.rollback()
+            raise HTTPException(status_code=422, detail=f"Simbolo '{sym}' inesistente")
 
-        if already_watched_globally:
-            # Simbolo gia' presente nelle watchlist di altri utenti: nessun costo in crediti.
-            existing_state = db.get(SymbolState, sym)
-            if existing_state is not None:
-                symbol_status = existing_state.status
-        else:
+        if not already_watched_globally:
             # Controllo di ammissione sul budget giornaliero della raccolta
             active_distinct = collector.count_active_watched_symbols(db)
             projected_cost = (active_distinct + 1) * cfg.twelve_data_time_series_credit_cost
@@ -351,20 +348,27 @@ def create_app(
                     ),
                 )
 
-            existing_state = db.get(SymbolState, sym)
-            if existing_state is not None and existing_state.status == "ok":
-                symbol_status = "ok"
-            else:
-                symbol_status = "pending_history"
-                db.execute(
-                    dialect_insert(db, SymbolState)
-                    .values(symbol=sym, status="pending_history", last_error=None)
-                    .on_conflict_do_update(
-                        index_elements=["symbol"],
-                        set_={"status": "pending_history", "last_error": None},
-                    )
+        if (
+            existing_state is None
+            or existing_state.status != "ok"
+            or existing_state.last_saved_date is None
+        ):
+            fetch_status = collector.fetch_initial_history(sym)
+            if fetch_status == "invalid":
+                db.rollback()
+                raise HTTPException(status_code=422, detail=f"Simbolo '{sym}' inesistente")
+            if fetch_status == "no_data":
+                db.rollback()
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Nessun dato di mercato disponibile per '{sym}'",
                 )
-                trigger_async_history = True
+            if fetch_status not in {"ok", "already_ok"}:
+                db.rollback()
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Impossibile verificare il simbolo '{sym}': {fetch_status}",
+                )
 
         stmt = (
             dialect_insert(db, WatchlistItem)
@@ -374,15 +378,12 @@ def create_app(
         db.execute(stmt)
         db.commit()
 
-        if trigger_async_history:
-            collector.enqueue_initial_history(sym)
-
         return {
             "user_id": user_id,
             "user_email": email,
             "symbol": sym,
             "status": "added",
-            "symbol_status": symbol_status,
+            "symbol_status": "ok",
         }
 
     @application.delete("/watchlist/by-id/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -438,13 +439,35 @@ def create_app(
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @application.get("/prices/{symbol}/latest", response_model=LatestPriceResponse)
-    def get_latest_price(symbol: str, db: Session = Depends(get_db)):
+    def get_latest_price(
+        symbol: str,
+        db: Session = Depends(get_db),
+        collector: PriceCollector = Depends(get_collector_dep),
+    ):
         sym = symbol.upper().strip()
         row = db.execute(
             select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(1)
         ).scalar_one_or_none()
         if row is None:
-            raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
+            symbol_state = db.get(SymbolState, sym)
+            if symbol_state is None or symbol_state.status != "invalid":
+                fetch_status = collector.fetch_initial_history(sym)
+                if fetch_status not in {"ok", "already_ok"}:
+                    if fetch_status in {"invalid", "no_data"}:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Nessun prezzo disponibile per {sym}",
+                        )
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Impossibile recuperare il prezzo di {sym}: {fetch_status}",
+                    )
+
+                row = db.execute(
+                    select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(1)
+                ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
         stale, last_success_at = _compute_staleness(db, sym, row.date)
         return LatestPriceResponse(
             symbol=row.symbol,

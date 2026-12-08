@@ -36,7 +36,7 @@ Apri `http://127.0.0.1:8765` nel browser. Il client usa un proxy locale incluso 
 curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d '{"email":"mario@example.com"}'
 # Usa l'id UUID restituito nella risposta come <USER_ID> per le richieste successive.
 
-# 2. Aggiungi titolo in watchlist (scarica ~1 mese di storico OHLCV)
+# 2. Verifica e aggiungi titolo in watchlist (scarica ~1 mese di storico OHLCV prima dell'inserimento)
 curl -X POST http://localhost:8002/watchlist -H "Content-Type: application/json" -d '{"user_id":"<USER_ID>","user_email":"mario@example.com","symbol":"AAPL"}'
 
 # 3. Apri portafoglio (10.000 USD)
@@ -95,10 +95,10 @@ curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d 
 
 | Metodo e Path | Descrizione |
 |---|---|
-| `POST /watchlist` | Aggiunge un simbolo alla watchlist (`201` immediato, `pending_history` + recupero 30g asincrono se nuovo; `0` crediti se gia' seguito da altri utenti; `422` se il budget giornaliero verrebbe superato) |
+| `POST /watchlist` | Verifica il simbolo e ne recupera lo storico iniziale prima di inserirlo (`201` se valido; `422` se inesistente/senza dati o se il budget giornaliero verrebbe superato; `503` se non è possibile verificarlo; nessun costo aggiuntivo se già verificato e seguito da altri utenti) |
 | `GET /watchlist/{email}` / `GET /watchlist/by-id/{user_id}` | Restituisce i simboli seguiti dall'utente |
 | `DELETE /watchlist/by-id/{user_id}` / `/{symbol}` | Rimuove la watchlist o un singolo simbolo |
-| `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `stale` (`true` se indietro rispetto alla data piu' recente raccolta o se l'ultima raccolta non e' riuscita) e `last_successful_collection`. `orders` rifiuta gli ordini (`422 STALE_PRICE`) quando `stale=true` |
+| `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `stale` (`true` se indietro rispetto alla data piu' recente raccolta o se l'ultima raccolta non e' riuscita) e `last_successful_collection`. Se il simbolo non ha ancora prezzi, recupera e memorizza lo storico iniziale senza aggiungerlo alla watchlist. `orders` rifiuta gli ordini (`422 STALE_PRICE`) quando `stale=true` |
 | `GET /prices/{symbol}/history?days=30` | Storico giornaliero recente |
 | `GET /prices/{symbol}/average?days=N` | Media delle ultime `N` chiusure |
 | `POST /collect` | Avvia manualmente la raccolta con backfill (`200` se `success`, `207` se `partial`/`failed`, `409` se una raccolta e' gia' in corso) |
