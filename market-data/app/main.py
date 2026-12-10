@@ -130,14 +130,8 @@ def _compute_staleness(
     db: Session,
     symbol: str,
     symbol_date: dt_date,
-) -> tuple[bool, datetime | None]:
-    global_max_date = db.execute(select(func.max(Price.date))).scalar_one_or_none()
-    latest_completed = db.execute(
-        select(CollectionRun)
-        .where(CollectionRun.status != "in_progress")
-        .order_by(CollectionRun.started_at.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    collector: PriceCollector,
+) -> tuple[bool, datetime | None, dt_date]:
     last_success = db.execute(
         select(CollectionRun)
         .where(CollectionRun.status == "success")
@@ -149,16 +143,9 @@ def _compute_staleness(
     last_successful_collection = (
         (last_success.finished_at or last_success.started_at) if last_success is not None else None
     )
-
-    is_stale = False
-    if global_max_date is not None and symbol_date < global_max_date:
-        is_stale = True
-    if latest_completed is not None and latest_completed.status != "success":
-        is_stale = True
-    if sym_state is not None and sym_state.status != "ok":
-        is_stale = True
-
-    return is_stale, last_successful_collection
+    expected_date = collector.expected_market_date()
+    is_stale = symbol_date < expected_date or (sym_state is not None and sym_state.status != "ok")
+    return is_stale, last_successful_collection, expected_date
 
 
 def create_app(
@@ -190,6 +177,7 @@ def create_app(
             scheduler.add_job(
                 collector.run_collection,
                 "cron",
+                day_of_week="mon-fri",
                 hour=active_settings.collection_hour,
                 minute=active_settings.collection_minute,
                 kwargs={"trigger": "scheduled_primary"},
@@ -199,6 +187,7 @@ def create_app(
             scheduler.add_job(
                 collector.run_retry_if_needed,
                 "cron",
+                day_of_week="mon-fri",
                 hour=active_settings.retry_collection_hour,
                 minute=active_settings.retry_collection_minute,
                 id="retry_collection",
@@ -441,6 +430,10 @@ def create_app(
     @application.get("/prices/{symbol}/latest", response_model=LatestPriceResponse)
     def get_latest_price(
         symbol: str,
+        refresh_if_stale: bool = Query(
+            False,
+            description="Aggiorna dal provider solo se l'ultima barra e' stale",
+        ),
         db: Session = Depends(get_db),
         collector: PriceCollector = Depends(get_collector_dep),
     ):
@@ -468,7 +461,35 @@ def create_app(
                 ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
-        stale, last_success_at = _compute_staleness(db, sym, row.date)
+
+        stale, last_success_at, expected_date = _compute_staleness(db, sym, row.date, collector)
+        if stale and refresh_if_stale:
+            refresh_status = collector.refresh_stale_symbol(sym, expected_date)
+            if refresh_status == "invalid":
+                raise HTTPException(status_code=404, detail=f"Simbolo '{sym}' inesistente")
+            if refresh_status != "fresh":
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Prezzo aggiornato non disponibile per {sym}: {refresh_status}",
+                )
+            db.expire_all()
+            row = db.execute(
+                select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(1)
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
+            stale, last_success_at, expected_date = _compute_staleness(
+                db,
+                sym,
+                row.date,
+                collector,
+            )
+            if stale:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Prezzo aggiornato non disponibile per {sym}: sessione attesa {expected_date}",
+                )
+
         return LatestPriceResponse(
             symbol=row.symbol,
             date=row.date,
@@ -478,6 +499,7 @@ def create_app(
             close=row.close,
             volume=row.volume,
             stale=stale,
+            expected_market_date=expected_date,
             last_successful_collection=last_success_at,
         )
 
@@ -549,12 +571,6 @@ def create_app(
         last_run = db.execute(
             select(CollectionRun).order_by(CollectionRun.started_at.desc()).limit(1)
         ).scalar_one_or_none()
-        latest_completed = db.execute(
-            select(CollectionRun)
-            .where(CollectionRun.status != "in_progress")
-            .order_by(CollectionRun.started_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
         last_success = db.execute(
             select(CollectionRun)
             .where(CollectionRun.status == "success")
@@ -565,22 +581,28 @@ def create_app(
 
         watched_symbols = set(db.execute(select(WatchlistItem.symbol).distinct()).scalars().all())
         states = {st.symbol: st for st in db.execute(select(SymbolState)).scalars().all()}
-        all_symbols = sorted(watched_symbols | set(states.keys()))
+        symbol_dates = dict(
+            db.execute(
+                select(Price.symbol, func.max(Price.date))
+                .where(Price.symbol.in_(watched_symbols))
+                .group_by(Price.symbol)
+            ).all()
+        ) if watched_symbols else {}
 
         outdated: list[OutdatedSymbolInfo] = []
-        last_run_failed = latest_completed is not None and latest_completed.status != "success"
+        expected_date = collector.expected_market_date()
 
-        for sym in all_symbols:
+        for sym in sorted(watched_symbols):
             st = states.get(sym)
             if st is None:
-                if sym in watched_symbols:
-                    outdated.append(
-                        OutdatedSymbolInfo(
-                            symbol=sym,
-                            status="pending_history",
-                            reason="pending_history",
-                        )
+                outdated.append(
+                    OutdatedSymbolInfo(
+                        symbol=sym,
+                        status="pending_history",
+                        reason="pending_history",
+                        expected_market_date=expected_date,
                     )
+                )
                 continue
 
             reason: str | None = None
@@ -588,12 +610,10 @@ def create_app(
                 reason = "invalid"
             elif st.status == "pending_history":
                 reason = "pending_history"
-            elif latest_market_date is not None and (
-                st.last_saved_date is None or st.last_saved_date < latest_market_date
-            ):
-                reason = "behind_latest_date"
-            elif last_run_failed and sym in watched_symbols:
-                reason = "last_collection_failed"
+            elif symbol_dates.get(sym) is None:
+                reason = "no_saved_price"
+            elif symbol_dates[sym] < expected_date:
+                reason = "missing_market_session"
 
             if reason is not None:
                 outdated.append(
@@ -604,6 +624,7 @@ def create_app(
                         last_attempt_at=st.last_attempt_at,
                         last_error=st.last_error,
                         reason=reason,
+                        expected_market_date=expected_date,
                     )
                 )
 
@@ -628,6 +649,7 @@ def create_app(
                 else None
             ),
             latest_market_date=latest_market_date,
+            expected_market_date=expected_date,
             outdated_symbols=outdated,
             credit_usage=credit_status,
         )

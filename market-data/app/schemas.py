@@ -23,6 +23,7 @@ class OHLCVResponse(BaseModel):
 
 class LatestPriceResponse(OHLCVResponse):
     stale: bool
+    expected_market_date: date
     last_successful_collection: datetime | None = None
 
 
@@ -57,6 +58,7 @@ class OutdatedSymbolInfo(BaseModel):
     last_attempt_at: datetime | None = None
     last_error: str | None = None
     reason: str
+    expected_market_date: date | None = None
 
 
 class CreditUsageStatus(BaseModel):
@@ -73,5 +75,6 @@ class MarketDataStatusResponse(BaseModel):
     last_run: CollectionRunSummary | None = None
     last_successful_collection: datetime | None = None
     latest_market_date: date | None = None
+    expected_market_date: date
     outdated_symbols: list[OutdatedSymbolInfo]
     credit_usage: CreditUsageStatus

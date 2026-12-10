@@ -68,6 +68,14 @@ curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d 
 
 `market-data` utilizza l'endpoint `GET /time_series` di Twelve Data con intervallo `1day` e fuso `America/New_York`. Se `TWELVE_DATA_API_KEY` manca o e' vuota, il servizio termina immediatamente all'avvio (fail fast).
 
+La raccolta automatica opera dal lunedi' al venerdi' e usa il calendario NYSE (`exchange-calendars`) per saltare anche le festivita' di borsa senza consumare crediti. Una risposta senza una barra per l'ultima sessione attesa non viene trattata come festivita': il simbolo resta stale e appare in `/status` come `missing_market_session`. La raccolta continua a interrogare i simboli distinti presenti nelle watchlist, indipendentemente dal numero di utenti che seguono ciascun simbolo.
+
+Prima di eseguire un BUY o SELL, `orders` interroga `market-data` con `refresh_if_stale=true`: il provider viene chiamato solo se il dato salvato e' stale. Se il refresh non e' riuscito o non restituisce la sessione attesa, l'ordine resta `PENDING` e puo' essere riprovato con la stessa `Idempotency-Key`; il prezzo non viene fissato finche' non e' valido.
+
+Il servizio `orders` usa `MARKET_DATA_TIMEOUT` (default `90` secondi) per questa richiesta potenzialmente piu' lenta e la esegue una sola volta per tentativo, evitando refresh duplicati mentre l'ordine resta riprovabile.
+
+Gli ordini che restano `PENDING` vengono eliminati dopo `PENDING_ORDER_TTL_MINUTES` (default `10`). `orders` esegue la pulizia all'avvio e poi ogni 30 secondi; quindi la rimozione avviene entro circa 30 secondi dal TTL. Gli ordini `EXECUTED` e `REJECTED` non sono interessati.
+
 ### Variabili d'ambiente (`market-data`)
 
 | Variabile | Default | Descrizione |
@@ -98,16 +106,22 @@ curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d 
 | `POST /watchlist` | Verifica il simbolo e ne recupera lo storico iniziale prima di inserirlo (`201` se valido; `422` se inesistente/senza dati o se il budget giornaliero verrebbe superato; `503` se non è possibile verificarlo; nessun costo aggiuntivo se già verificato e seguito da altri utenti) |
 | `GET /watchlist/{email}` / `GET /watchlist/by-id/{user_id}` | Restituisce i simboli seguiti dall'utente |
 | `DELETE /watchlist/by-id/{user_id}` / `/{symbol}` | Rimuove la watchlist o un singolo simbolo |
-| `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `stale` (`true` se indietro rispetto alla data piu' recente raccolta o se l'ultima raccolta non e' riuscita) e `last_successful_collection`. Se il simbolo non ha ancora prezzi, recupera e memorizza lo storico iniziale senza aggiungerlo alla watchlist. `orders` rifiuta gli ordini (`422 STALE_PRICE`) quando `stale=true` |
+| `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `expected_market_date`, `stale` e `last_successful_collection`. La freschezza e' valutata per simbolo rispetto all'ultima sessione attesa NYSE, non rispetto all'ultima data globale o all'esito di un altro simbolo. Se `stale=true`, `?refresh_if_stale=true` tenta un aggiornamento mirato da Twelve Data; se non arriva un prezzo valido per la sessione attesa risponde `503`. Se il simbolo non ha prezzi, recupera lo storico iniziale senza aggiungerlo alla watchlist. |
 | `GET /prices/{symbol}/history?days=30` | Storico giornaliero recente |
 | `GET /prices/{symbol}/average?days=N` | Media delle ultime `N` chiusure |
 | `POST /collect` | Avvia manualmente la raccolta con backfill (`200` se `success`, `207` se `partial`/`failed`, `409` se una raccolta e' gia' in corso) |
-| `GET /status` | Restituisce esito dell'ultima esecuzione (`last_run`), simboli non aggiornati (`outdated_symbols`) e crediti usati nella giornata (`credit_usage`) |
+| `GET /status` | Restituisce esito dell'ultima esecuzione (`last_run`), `expected_market_date`, simboli delle watchlist non aggiornati (`outdated_symbols`, con ragione e ultima data salvata) e crediti usati nella giornata (`credit_usage`) |
 | `GET /health` | Readiness check con query al database |
+
+### Scadenza ordini (`orders`)
+
+| Variabile | Default | Descrizione |
+|---|---|---|
+| `PENDING_ORDER_TTL_MINUTES` | `10` | Minuti dopo i quali gli ordini ancora `PENDING` vengono eliminati |
 
 ### Test locali (con mock Twelve Data)
 
 ```bash
 cd market-data
-.\.venv\Scripts\pytest.exe -v tests/test_market_data.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

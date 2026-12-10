@@ -5,7 +5,7 @@ import logging
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings
 from .database import dialect_insert
+from .market_calendar import MarketCalendar
 from .models import CollectionRun, CreditUsage, Price, SymbolState, WatchlistItem
 from .request_id import run_id_var
 from .twelve_data import OHLCVBar, TwelveDataClient
@@ -30,11 +31,13 @@ class PriceCollector:
         td_client: TwelveDataClient,
         *,
         now_fn=None,
+        market_calendar: MarketCalendar | None = None,
     ) -> None:
         self.settings = settings
         self.session_factory = session_factory
         self.td_client = td_client
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.market_calendar = market_calendar or MarketCalendar()
         self._collection_lock = threading.Lock()
         self._history_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="history-backfill")
         self._symbol_locks_guard = threading.Lock()
@@ -62,6 +65,19 @@ class PriceCollector:
 
     def current_ny_date(self) -> date:
         return self.current_utc().astimezone(ZoneInfo(self.settings.market_timezone)).date()
+
+    def expected_market_date(self, now: datetime | None = None) -> date:
+        current = now or self.current_utc()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        market_now = current.astimezone(ZoneInfo(self.settings.market_timezone))
+        today = market_now.date()
+        collection_time = dt_time(self.settings.collection_hour, self.settings.collection_minute)
+        if self.market_calendar.is_session(today) and market_now.time().replace(tzinfo=None) >= collection_time:
+            return today
+
+        candidate = today - timedelta(days=1) if self.market_calendar.is_session(today) else today
+        return self.market_calendar.previous_session_on_or_before(candidate)
 
     def current_quota_date(self) -> date:
         return self.current_utc().astimezone(ZoneInfo(self.settings.twelve_data_quota_timezone)).date()
@@ -273,6 +289,102 @@ class PriceCollector:
         finally:
             run_id_var.reset(token)
 
+    def refresh_stale_symbol(self, symbol: str, expected_date: date) -> str:
+        """Aggiorna un simbolo stale con una richiesta mirata prima dell'uso in un ordine."""
+        sym = symbol.upper().strip()
+        with self._get_symbol_lock(sym):
+            with self.session_factory() as db:
+                state = db.get(SymbolState, sym)
+                if state is not None and state.status == "invalid":
+                    return "invalid"
+                last_saved_date = db.execute(
+                    select(func.max(Price.date)).where(Price.symbol == sym)
+                ).scalar_one_or_none()
+                if (
+                    last_saved_date is not None
+                    and last_saved_date >= expected_date
+                    and state is not None
+                    and state.status == "ok"
+                ):
+                    return "fresh"
+
+                cost = self.settings.twelve_data_time_series_credit_cost
+                used = self.get_credits_used_today(db)
+                if used + cost > self.settings.twelve_data_credits_per_day:
+                    self._upsert_symbol_state(
+                        db,
+                        sym,
+                        status=state.status if state is not None else "pending_history",
+                        last_attempt_at=self.current_utc(),
+                        last_error="Limite crediti giornaliero raggiunto per il refresh del prezzo",
+                    )
+                    return "quota"
+                start_date = (
+                    last_saved_date
+                    if last_saved_date is not None
+                    else expected_date - timedelta(days=self.settings.twelve_data_history_days)
+                )
+
+            batch_res = self.td_client.fetch_time_series(
+                [sym],
+                start_date=start_date,
+                end_date=expected_date,
+            )
+
+            with self.session_factory() as db:
+                if batch_res.credits_consumed > 0:
+                    self.record_credits_used(db, batch_res.credits_consumed)
+
+                result = batch_res.per_symbol.get(sym)
+                state = db.get(SymbolState, sym)
+                previous_status = state.status if state is not None else "pending_history"
+                now = self.current_utc()
+
+                if result is None or result.status == "error":
+                    self._upsert_symbol_state(
+                        db,
+                        sym,
+                        status=previous_status,
+                        last_attempt_at=now,
+                        last_error=(
+                            result.error if result is not None else batch_res.error_message
+                        ) or "Risposta Twelve Data mancante",
+                    )
+                    return "unavailable"
+                if result.status == "invalid":
+                    self._upsert_symbol_state(
+                        db,
+                        sym,
+                        status="invalid",
+                        last_attempt_at=now,
+                        last_error=result.error or "Simbolo inesistente",
+                    )
+                    return "invalid"
+
+                self.upsert_prices(db, sym, result.bars)
+                max_date = db.execute(
+                    select(func.max(Price.date)).where(Price.symbol == sym)
+                ).scalar_one_or_none()
+                if max_date is not None and max_date >= expected_date:
+                    self._upsert_symbol_state(
+                        db,
+                        sym,
+                        status="ok",
+                        last_saved_date=max_date,
+                        last_attempt_at=now,
+                        last_error=None,
+                    )
+                    return "fresh"
+
+                self._upsert_symbol_state(
+                    db,
+                    sym,
+                    status=previous_status,
+                    last_attempt_at=now,
+                    last_error=f"Nessun dato per la sessione attesa {expected_date.isoformat()}",
+                )
+                return "no_data"
+
     def count_active_watched_symbols(self, db: Session) -> int:
         """Conta i simboli distinti seguiti non marcati invalid."""
         invalid_subq = select(SymbolState.symbol).where(SymbolState.status == "invalid")
@@ -299,6 +411,10 @@ class PriceCollector:
         target_symbols: list[str] | None = None,
     ) -> CollectionRun | None:
         """Esegue la raccolta giornaliera con backfill, batching, budget e lock anti-sovrapposizione."""
+        if trigger != "manual" and not self.market_calendar.is_session(self.current_ny_date()):
+            logger.info("Raccolta (%s) saltata: oggi non e' una sessione di mercato", trigger)
+            return None
+
         if not self._collection_lock.acquire(blocking=False):
             logger.warning("Raccolta (%s) saltata: altra esecuzione gia' in corso", trigger)
             return None
@@ -308,6 +424,7 @@ class PriceCollector:
         try:
             started_at = self.current_utc()
             today_ny = self.current_ny_date()
+            expected_date = self.expected_market_date(started_at)
 
             with self.session_factory() as db:
                 symbols = self._collect_watched_symbols(db, target_symbols=target_symbols)
@@ -431,7 +548,7 @@ class PriceCollector:
                                 max_date = db.execute(
                                     select(func.max(Price.date)).where(Price.symbol == sym)
                                 ).scalar_one_or_none()
-                                if max_date is not None:
+                                if max_date is not None and max_date >= expected_date:
                                     self._upsert_symbol_state(
                                         db,
                                         sym,
@@ -445,12 +562,15 @@ class PriceCollector:
                                     self._upsert_symbol_state(
                                         db,
                                         sym,
-                                        status="pending_history",
+                                        status=prev_status,
                                         last_attempt_at=now,
-                                        last_error="Nessuna barra OHLCV valida ricevuta",
+                                        last_error=(
+                                            f"Nessun dato per la sessione attesa "
+                                            f"{expected_date.isoformat()}"
+                                        ),
                                     )
                                     missing.append(sym)
-                                    error_notes.append(f"{sym}: no valid bars")
+                                    error_notes.append(f"{sym}: missing session {expected_date.isoformat()}")
                                 continue
 
                             # sym_res.status == "error"
@@ -518,6 +638,9 @@ class PriceCollector:
 
     def should_run_retry_collection(self) -> bool:
         """Il secondo tentativo parte solo se la raccolta di oggi non ha completato tutti i simboli."""
+        if not self.market_calendar.is_session(self.current_ny_date()):
+            return False
+
         ny_tz = ZoneInfo(self.settings.market_timezone)
         now_ny = self.current_utc().astimezone(ny_tz)
         day_start_ny = now_ny.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -558,18 +681,7 @@ class PriceCollector:
 
     def should_run_startup_recovery(self) -> bool:
         """All'avvio verifica se l'ultima raccolta riuscita e' piu' vecchia dell'ultima esecuzione prevista."""
-        ny_tz = ZoneInfo(self.settings.market_timezone)
-        now_ny = self.current_utc().astimezone(ny_tz)
-        scheduled_today = now_ny.replace(
-            hour=self.settings.collection_hour,
-            minute=self.settings.collection_minute,
-            second=0,
-            microsecond=0,
-        )
-        last_expected_ny = (
-            scheduled_today if now_ny >= scheduled_today else scheduled_today - timedelta(days=1)
-        )
-        last_expected_utc = last_expected_ny.astimezone(timezone.utc)
+        expected_date = self.expected_market_date()
 
         with self.session_factory() as db:
             symbols = self._collect_watched_symbols(db)
@@ -600,7 +712,8 @@ class PriceCollector:
             started = latest_success.started_at
             if started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
-            return started.astimezone(timezone.utc) < last_expected_utc
+            started_market_date = started.astimezone(ZoneInfo(self.settings.market_timezone)).date()
+            return started_market_date < expected_date
 
     def run_retry_if_needed(self) -> CollectionRun | None:
         if not self.should_run_retry_collection():

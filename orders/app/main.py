@@ -6,7 +6,7 @@ POST   /orders                  Inserisce un ordine. Header obbligatorio: Idempo
                                 403 acquisto in DELETING / account in chiusura finale
                                 404 utente, portafoglio o prezzo (NO_PRICE) non trovato
                                 409 chiave riusata con payload diverso
-                                422 payload/chiave/prezzo non validi, prezzo stale, fondi o azioni insufficienti
+                                422 payload/chiave/prezzo non validi, fondi o azioni insufficienti
                                 502 errori definitivi gRPC verso portfolio (diversi da INVALID_ARGUMENT)
 GET    /orders/{id}             Un ordine
 GET    /orders?user_id=         Ordini dell'identita' esatta dell'utente
@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -36,6 +36,10 @@ from .database import get_db, init_db
 from .generated import portfolio_pb2 as pb2
 from .generated import portfolio_pb2_grpc as pb2_grpc
 from .models import Order, OrderUserLifecycle
+from .pending_order_cleanup import (
+    PENDING_ORDER_CLEANUP_INTERVAL_SECONDS,
+    expire_pending_orders,
+)
 from .request_id import request_id_var, setup_logging
 from .schemas import OrderCreate, OrderOut
 
@@ -46,6 +50,7 @@ USERS_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001")
 MARKET_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002")
 PORTFOLIO_GRPC = os.getenv("PORTFOLIO_GRPC", "portfolio:50051")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
+MARKET_DATA_TIMEOUT = float(os.getenv("MARKET_DATA_TIMEOUT", "90"))
 GRPC_TIMEOUT = float(os.getenv("GRPC_TIMEOUT", "3"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 Q = Decimal("0.0001")
@@ -70,11 +75,33 @@ channel = grpc.insecure_channel(PORTFOLIO_GRPC)
 stub = pb2_grpc.PortfolioStub(channel)
 
 
+async def pending_order_cleanup_worker() -> None:
+    while True:
+        await asyncio.sleep(PENDING_ORDER_CLEANUP_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(expire_pending_orders)
+        except SQLAlchemyError:
+            logger.exception("Pulizia periodica degli ordini PENDING non riuscita")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await asyncio.to_thread(init_db)
-    yield
-    channel.close()
+    cleanup_task = None
+    try:
+        await asyncio.to_thread(init_db)
+        await asyncio.to_thread(expire_pending_orders)
+        cleanup_task = asyncio.create_task(pending_order_cleanup_worker())
+        yield
+    finally:
+        try:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                try:
+                    await cleanup_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            channel.close()
 
 
 app = FastAPI(title="Servizio orders", version="1.0.0", lifespan=lifespan)
@@ -103,19 +130,24 @@ app.add_exception_handler(OperationalError, db_unavailable)
 app.add_exception_handler(PoolTimeoutError, db_unavailable)
 
 
-def http_get(url: str):
+def http_get(
+    url: str,
+    *,
+    timeout: float = HTTP_TIMEOUT,
+    max_attempts: int = MAX_ATTEMPTS,
+):
     """GET idempotente con retry e backoff su errori di rete e 5xx."""
     headers = {"X-Request-ID": request_id_var.get()}
     delay = 0.3
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
-            r = httpx.get(url, timeout=HTTP_TIMEOUT, headers=headers)
+            r = httpx.get(url, timeout=timeout, headers=headers)
             if r.status_code < 500:
                 return r
             logger.warning("%s -> %s (tentativo %d)", url, r.status_code, attempt)
         except httpx.HTTPError as exc:
             logger.warning("%s errore %s (tentativo %d)", url, type(exc).__name__, attempt)
-        if attempt < MAX_ATTEMPTS:
+        if attempt < max_attempts:
             time.sleep(delay)
             delay *= 2
     return None
@@ -168,15 +200,21 @@ def process(order: Order, db: Session) -> Order:
     # 1) Fissa il prezzo letto da market-data sull'ordine prima della chiamata gRPC,
     #    cosi' un eventuale retry usa esattamente lo stesso prezzo e la stessa data.
     if order.price is None:
-        r = http_get(f"{MARKET_URL}/prices/{order.symbol}/latest")
+        r = http_get(
+            f"{MARKET_URL}/prices/{order.symbol}/latest?refresh_if_stale=true",
+            timeout=MARKET_DATA_TIMEOUT,
+            max_attempts=1,
+        )
         if r is None:
             return order  # market-data non raggiungibile -> resta PENDING
+        if r.status_code >= 500:
+            return order  # refresh non riuscito -> resta PENDING per il retry
         if r.status_code != 200:
             return reject(order, db, "NO_PRICE")
         try:
             data = r.json()
             if data.get("stale") is True:
-                return reject(order, db, "STALE_PRICE")
+                return order
             price = Decimal(str(data["close"])).quantize(Q)
             price_date = date.fromisoformat(data["date"])
         except (KeyError, ValueError, InvalidOperation):
