@@ -74,7 +74,7 @@ Prima di eseguire un BUY o SELL, `orders` interroga `market-data` con `refresh_i
 
 Il servizio `orders` usa `MARKET_DATA_TIMEOUT` (default `90` secondi) per questa richiesta potenzialmente piu' lenta e la esegue una sola volta per tentativo, evitando refresh duplicati mentre l'ordine resta riprovabile.
 
-Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambiguo può significare che il portafoglio ha già applicato l'ordine. Conservare la riga, inclusi chiave idempotente e prezzo, permette al client di riprovare con gli stessi dati e ottenere il replay corretto. Gli ordini vengono comunque eliminati quando si cancellano gli ordini dell'utente.
+Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambiguo può significare che il portafoglio ha già applicato l'ordine. Il servizio `orders` effettua alcuni retry gRPC interni, ma se l'esito resta ambiguo non avvia una riconciliazione automatica: il recupero richiede che il client ripeta la richiesta `POST /orders` con la stessa `Idempotency-Key` e lo stesso payload. In quel caso `portfolio` restituisce l'esito già registrato e `orders` aggiorna lo stato. Se il client non riprova, l'ordine può restare `PENDING` in `orders` anche se è già stato applicato in `portfolio`, lasciando i due servizi disallineati. Gli ordini vengono comunque eliminati quando si cancellano gli ordini dell'utente.
 
 ### Variabili d'ambiente (`market-data`)
 
