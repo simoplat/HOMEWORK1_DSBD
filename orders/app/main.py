@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -36,10 +36,6 @@ from .database import get_db, init_db
 from .generated import portfolio_pb2 as pb2
 from .generated import portfolio_pb2_grpc as pb2_grpc
 from .models import Order, OrderUserLifecycle
-from .pending_order_cleanup import (
-    PENDING_ORDER_CLEANUP_INTERVAL_SECONDS,
-    expire_pending_orders,
-)
 from .request_id import request_id_var, setup_logging
 from .schemas import OrderCreate, OrderOut
 
@@ -75,33 +71,13 @@ channel = grpc.insecure_channel(PORTFOLIO_GRPC)
 stub = pb2_grpc.PortfolioStub(channel)
 
 
-async def pending_order_cleanup_worker() -> None:
-    while True:
-        await asyncio.sleep(PENDING_ORDER_CLEANUP_INTERVAL_SECONDS)
-        try:
-            await asyncio.to_thread(expire_pending_orders)
-        except SQLAlchemyError:
-            logger.exception("Pulizia periodica degli ordini PENDING non riuscita")
-
-
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    cleanup_task = None
     try:
         await asyncio.to_thread(init_db)
-        await asyncio.to_thread(expire_pending_orders)
-        cleanup_task = asyncio.create_task(pending_order_cleanup_worker())
         yield
     finally:
-        try:
-            if cleanup_task is not None:
-                cleanup_task.cancel()
-                try:
-                    await cleanup_task
-                except asyncio.CancelledError:
-                    pass
-        finally:
-            channel.close()
+        channel.close()
 
 
 app = FastAPI(title="Servizio orders", version="1.0.0", lifespan=lifespan)

@@ -74,7 +74,7 @@ Prima di eseguire un BUY o SELL, `orders` interroga `market-data` con `refresh_i
 
 Il servizio `orders` usa `MARKET_DATA_TIMEOUT` (default `90` secondi) per questa richiesta potenzialmente piu' lenta e la esegue una sola volta per tentativo, evitando refresh duplicati mentre l'ordine resta riprovabile.
 
-Gli ordini che restano `PENDING` vengono eliminati dopo `PENDING_ORDER_TTL_MINUTES` (default `10`). `orders` esegue la pulizia all'avvio e poi ogni 30 secondi; quindi la rimozione avviene entro circa 30 secondi dal TTL. Gli ordini `EXECUTED` e `REJECTED` non sono interessati.
+Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambiguo può significare che il portafoglio ha già applicato l'ordine. Conservare la riga, inclusi chiave idempotente e prezzo, permette al client di riprovare con gli stessi dati e ottenere il replay corretto. Gli ordini vengono comunque eliminati quando si cancellano gli ordini dell'utente.
 
 ### Variabili d'ambiente (`market-data`)
 
@@ -112,12 +112,6 @@ Gli ordini che restano `PENDING` vengono eliminati dopo `PENDING_ORDER_TTL_MINUT
 | `POST /collect` | Avvia manualmente la raccolta con backfill (`200` se `success`, `207` se `partial`/`failed`, `409` se una raccolta e' gia' in corso) |
 | `GET /status` | Restituisce esito dell'ultima esecuzione (`last_run`), `expected_market_date`, simboli delle watchlist non aggiornati (`outdated_symbols`, con ragione e ultima data salvata) e crediti usati nella giornata (`credit_usage`) |
 | `GET /health` | Readiness check con query al database |
-
-### Scadenza ordini (`orders`)
-
-| Variabile | Default | Descrizione |
-|---|---|---|
-| `PENDING_ORDER_TTL_MINUTES` | `10` | Minuti dopo i quali gli ordini ancora `PENDING` vengono eliminati |
 
 ### Test locali (con mock Twelve Data)
 
