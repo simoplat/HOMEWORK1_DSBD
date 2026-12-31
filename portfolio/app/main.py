@@ -1,5 +1,5 @@
 """
-Microservizio portfolio (REST 8003, gRPC 50051).
+Microservizio portfolio (REST 8003, Kafka consumer group 'portfolio').
 
 REST:
   POST   /portfolios                  Apre un portafoglio (10.000 USD) per un utente ACTIVE
@@ -7,8 +7,8 @@ REST:
   POST   /portfolios/by-id/{user_id}/withdraw Preleva tutto il cash se non ci sono azioni
   DELETE /portfolios/by-id/{user_id}  Elimina solo se saldo e posizioni sono a zero (409 altrimenti, marcando CLOSING)
   GET    /health
-gRPC:
-  ApplyOrder                          Applica un ordine, idempotente su order_id
+Kafka:
+  orders.commands -> applica l'ordine (idempotente su order_id) -> orders.results
 """
 import asyncio
 import logging
@@ -26,7 +26,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from .database import get_db, init_db
-from .grpc_server import start_grpc
+from .kafka_worker import PortfolioKafkaWorker
 from .models import AppliedOrder, Portfolio, PortfolioLifecycle
 from .request_id import request_id_var, setup_logging
 from .schemas import CashWithdrawalOut, PortfolioCreate, PortfolioOut
@@ -36,18 +36,23 @@ setup_logging()
 logger = logging.getLogger("portfolio")
 
 INITIAL_CASH = Decimal(os.getenv("INITIAL_CASH", "10000"))
-GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
+KAFKA_ENABLED = os.getenv("KAFKA_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await asyncio.to_thread(init_db)
-    server = start_grpc(GRPC_PORT)
-    yield
-    server.stop(grace=5)
+    worker = PortfolioKafkaWorker()
+    if KAFKA_ENABLED:
+        worker.start()
+    try:
+        yield
+    finally:
+        if KAFKA_ENABLED:
+            worker.stop()
 
 
-app = FastAPI(title="Servizio portfolio", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Servizio portfolio", version="2.0.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -191,7 +196,7 @@ def withdraw_cash(user_id: str, db: Session = Depends(get_db)):
 def delete_portfolio_by_id(user_id: str, db: Session = Depends(get_db)):
     """
     Elimina il portafoglio solo se saldo e posizioni sono a zero.
-    In caso contrario marca il portafoglio come CLOSING (bloccando nuovi BUY in gRPC) e risponde 409.
+    In caso contrario marca il portafoglio come CLOSING (bloccando nuovi BUY su Kafka) e risponde 409.
     """
     lifecycle = lock_portfolio_lifecycle(db, user_id)
     if lifecycle.status == "CLOSED":

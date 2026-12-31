@@ -71,15 +71,21 @@ services:
       DATABASE_URL: postgresql+psycopg://${PORTFOLIO_DB_USER:-portfolio}:${PORTFOLIO_DB_PASSWORD:-changeme}@db-portfolio:5432/${PORTFOLIO_DB_NAME:-portfolio}
       USERS_SERVICE_URL: ${USERS_SERVICE_URL:-http://users:8001}
       INITIAL_CASH: ${INITIAL_CASH:-10000}
-      GRPC_PORT: ${GRPC_PORT:-50051}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_COMMANDS_TOPIC: ${KAFKA_COMMANDS_TOPIC:-orders.commands}
+      KAFKA_RESULTS_TOPIC: ${KAFKA_RESULTS_TOPIC:-orders.results}
+      KAFKA_PORTFOLIO_GROUP: ${KAFKA_PORTFOLIO_GROUP:-portfolio}
+      KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
     networks:
       - services-net
       - portfolio-net
     depends_on:
       db-portfolio:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     restart: on-failure
 
   orders:
@@ -91,16 +97,19 @@ services:
       DATABASE_URL: postgresql+psycopg://${ORDERS_DB_USER:-orders}:${ORDERS_DB_PASSWORD:-changeme}@db-orders:5432/${ORDERS_DB_NAME:-orders}
       USERS_SERVICE_URL: ${USERS_SERVICE_URL:-http://users:8001}
       MARKET_DATA_SERVICE_URL: ${MARKET_DATA_SERVICE_URL:-http://market-data:8002}
-      PORTFOLIO_GRPC: ${PORTFOLIO_GRPC:-portfolio:50051}
       HTTP_TIMEOUT: ${HTTP_TIMEOUT:-3}
       MARKET_DATA_TIMEOUT: ${MARKET_DATA_TIMEOUT:-3}
       MARKET_DATA_MAX_ATTEMPTS: ${MARKET_DATA_MAX_ATTEMPTS:-1}
-      GRPC_TIMEOUT: ${GRPC_TIMEOUT:-3}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
       RETRY_AFTER_SECONDS: ${RETRY_AFTER_SECONDS:-30}
       MD_CB_FAIL_MAX: ${MD_CB_FAIL_MAX:-5}
       MD_CB_RESET_TIMEOUT: ${MD_CB_RESET_TIMEOUT:-30}
       MD_CB_SUCCESS_THRESHOLD: ${MD_CB_SUCCESS_THRESHOLD:-2}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_COMMANDS_TOPIC: ${KAFKA_COMMANDS_TOPIC:-orders.commands}
+      KAFKA_RESULTS_TOPIC: ${KAFKA_RESULTS_TOPIC:-orders.results}
+      KAFKA_ORDERS_GROUP: ${KAFKA_ORDERS_GROUP:-orders}
+      KAFKA_ENABLED: ${KAFKA_ENABLED:-true}
       OUTBOX_RELAY_ENABLED: ${OUTBOX_RELAY_ENABLED:-true}
       OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-2}
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-10}
@@ -113,9 +122,53 @@ services:
     depends_on:
       db-orders:
         condition: service_healthy
-      portfolio:
-        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
     restart: on-failure
+
+  kafka:
+    image: apache/kafka:latest
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - services-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: on-failure
+
+  kafka-init:
+    image: apache/kafka:latest
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - services-net
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_COMMANDS_TOPIC:-orders.commands} --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_RESULTS_TOPIC:-orders.results} --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+    restart: "no"
 
   db-users:
     image: postgres:17
@@ -201,3 +254,4 @@ volumes:
   market-data-vol:
   portfolio-data:
   orders-data:
+  kafka-data:

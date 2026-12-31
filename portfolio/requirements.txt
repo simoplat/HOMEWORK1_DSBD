@@ -4,6 +4,4 @@ sqlalchemy==2.1.9
 psycopg[binary]==3.3.6
 pydantic[email]==2.14.1
 httpx==0.29.0
-grpcio==1.86.0
-grpcio-tools==1.86.0
-protobuf>=7.36.2,<8.0
+confluent-kafka>=2.16.0,<3.0

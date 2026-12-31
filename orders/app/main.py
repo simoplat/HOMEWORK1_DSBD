@@ -1,7 +1,7 @@
 """
 Microservizio orders (porta 8004).
 
-POST   /orders                   Inserisce un ordine in modo asincrono (transactional outbox).
+POST   /orders                   Inserisce un ordine in modo asincrono (transactional outbox -> Kafka).
                                  Header obbligatorio: Idempotency-Key (UUID).
                                  202 nuovo ordine PENDING con prezzo fissato (Location: /orders/{id})
                                      o replay ancora PENDING (nessun secondo messaggio)
@@ -16,6 +16,10 @@ GET    /orders/{id}              Un ordine
 GET    /orders?user_id=          Ordini dell'identita' esatta dell'utente
 DELETE /orders/by-user/{user_id} Elimina ordini ed eventi outbox di un user_id (cancellazione utente)
 GET    /health                   Readiness check + stato circuit breaker market-data
+
+Kafka:
+  Produce su orders.commands (chiave: user_id, header: X-Request-ID) via outbox relay.
+  Consuma da orders.results (consumer group: orders) aggiornando Order.status.
 """
 import asyncio
 import logging
@@ -29,7 +33,6 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
 
-import grpc
 import httpx
 import pybreaker
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -41,8 +44,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal, get_db, init_db
-from .generated import portfolio_pb2 as pb2
-from .generated import portfolio_pb2_grpc as pb2_grpc
+from .kafka_client import OrdersResultConsumer, create_producer, publish_command_sync
 from .models import Order, OrderUserLifecycle, OutboxEvent
 from .request_id import request_id_var, setup_logging
 from .schemas import OrderCreate, OrderOut
@@ -52,11 +54,9 @@ logger = logging.getLogger("orders")
 
 USERS_URL = os.getenv("USERS_SERVICE_URL", "http://users:8001").rstrip("/")
 MARKET_URL = os.getenv("MARKET_DATA_SERVICE_URL", "http://market-data:8002").rstrip("/")
-PORTFOLIO_GRPC = os.getenv("PORTFOLIO_GRPC", "portfolio:50051")
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "3"))
 MARKET_DATA_TIMEOUT = float(os.getenv("MARKET_DATA_TIMEOUT", "3"))
 MARKET_DATA_MAX_ATTEMPTS = max(1, int(os.getenv("MARKET_DATA_MAX_ATTEMPTS", "1")))
-GRPC_TIMEOUT = float(os.getenv("GRPC_TIMEOUT", "3"))
 MAX_ATTEMPTS = max(1, int(os.getenv("MAX_ATTEMPTS", "3")))
 RETRY_AFTER_SECONDS = max(1, int(os.getenv("RETRY_AFTER_SECONDS", "30")))
 
@@ -64,6 +64,7 @@ MD_CB_FAIL_MAX = max(1, int(os.getenv("MD_CB_FAIL_MAX", "5")))
 MD_CB_RESET_TIMEOUT = max(1, int(os.getenv("MD_CB_RESET_TIMEOUT", "30")))
 MD_CB_SUCCESS_THRESHOLD = max(1, int(os.getenv("MD_CB_SUCCESS_THRESHOLD", "2")))
 
+KAFKA_ENABLED = os.getenv("KAFKA_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 OUTBOX_RELAY_ENABLED = os.getenv("OUTBOX_RELAY_ENABLED", "true").strip().lower() in {
     "1",
     "true",
@@ -77,21 +78,6 @@ OUTBOX_RETRY_BASE_SECONDS = float(os.getenv("OUTBOX_RETRY_BASE_SECONDS", "2"))
 OUTBOX_RETRY_MAX_SECONDS = float(os.getenv("OUTBOX_RETRY_MAX_SECONDS", "60"))
 
 Q = Decimal("0.0001")
-RETRYABLE = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
-DEFINITIVE_FAILURES = (
-    grpc.StatusCode.INVALID_ARGUMENT,
-    grpc.StatusCode.NOT_FOUND,
-    grpc.StatusCode.FAILED_PRECONDITION,
-    grpc.StatusCode.PERMISSION_DENIED,
-    grpc.StatusCode.UNAUTHENTICATED,
-    grpc.StatusCode.UNIMPLEMENTED,
-)
-
-
-class DefinitivePortfolioError(Exception):
-    def __init__(self, code: grpc.StatusCode):
-        self.code = code
-        super().__init__(code.name)
 
 
 class _MarketDataUnavailableError(RuntimeError):
@@ -138,26 +124,30 @@ market_data_breaker = pybreaker.CircuitBreaker(
     name="market-data",
 )
 
-channel = grpc.insecure_channel(PORTFOLIO_GRPC)
-stub = pb2_grpc.PortfolioStub(channel)
-
 _outbox_stop = threading.Event()
 _outbox_wakeup = threading.Event()
 
 
 def _outbox_relay_loop() -> None:
-    logger.info("Relay outbox avviato (poll=%.1fs, lease=%ds)", OUTBOX_POLL_INTERVAL, OUTBOX_LEASE_SECONDS)
-    while not _outbox_stop.is_set():
-        _outbox_wakeup.clear()
+    logger.info("Relay outbox Kafka avviato (poll=%.1fs, lease=%ds)", OUTBOX_POLL_INTERVAL, OUTBOX_LEASE_SECONDS)
+    producer = create_producer()
+    try:
+        while not _outbox_stop.is_set():
+            _outbox_wakeup.clear()
+            try:
+                processed = process_outbox_batch(producer)
+            except Exception:
+                logger.exception("Errore inatteso nel ciclo relay outbox")
+                processed = 0
+            if processed > 0 and not _outbox_stop.is_set():
+                continue
+            _outbox_wakeup.wait(timeout=OUTBOX_POLL_INTERVAL)
+    finally:
         try:
-            processed = process_outbox_batch()
+            producer.flush(5)
         except Exception:
-            logger.exception("Errore inatteso nel ciclo relay outbox")
-            processed = 0
-        if processed > 0 and not _outbox_stop.is_set():
-            continue
-        _outbox_wakeup.wait(timeout=OUTBOX_POLL_INTERVAL)
-    logger.info("Relay outbox terminato")
+            logger.exception("Errore nel flush del producer outbox orders")
+        logger.info("Relay outbox Kafka terminato")
 
 
 @asynccontextmanager
@@ -166,24 +156,32 @@ async def lifespan(_app: FastAPI):
     _outbox_stop.clear()
     _outbox_wakeup.clear()
     relay_thread: threading.Thread | None = None
-    if OUTBOX_RELAY_ENABLED:
+    results_consumer: OrdersResultConsumer | None = None
+
+    if KAFKA_ENABLED and OUTBOX_RELAY_ENABLED:
         relay_thread = threading.Thread(
             target=_outbox_relay_loop,
             daemon=True,
             name="orders-outbox-relay",
         )
         relay_thread.start()
+
+    if KAFKA_ENABLED:
+        results_consumer = OrdersResultConsumer(get_user_by_id)
+        results_consumer.start()
+
     try:
         yield
     finally:
         _outbox_stop.set()
         _outbox_wakeup.set()
         if relay_thread is not None:
-            relay_thread.join(timeout=5)
-        channel.close()
+            relay_thread.join(timeout=10)
+        if results_consumer is not None:
+            results_consumer.stop()
 
 
-app = FastAPI(title="Servizio orders", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Servizio orders", version="3.0.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -318,31 +316,6 @@ def fetch_fresh_price(symbol: str) -> tuple[Decimal, date]:
     return price, price_date
 
 
-def apply_on_portfolio_payload(payload: dict):
-    """ApplyOrder e' idempotente su order_id: il retry e' sicuro anche dopo DEADLINE_EXCEEDED."""
-    req = pb2.ApplyOrderRequest(
-        order_id=payload["order_id"],
-        user_id=payload["user_id"],
-        symbol=payload["symbol"],
-        side=pb2.Side.Value(payload["side"]),
-        quantity=int(payload["quantity"]),
-        price=str(payload["price"]),
-    )
-    meta = (("x-request-id", request_id_var.get()),)
-    delay = 0.3
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            return stub.ApplyOrder(req, timeout=GRPC_TIMEOUT, metadata=meta)
-        except grpc.RpcError as exc:
-            logger.warning("gRPC ApplyOrder %s (tentativo %d)", exc.code().name, attempt)
-            if exc.code() in DEFINITIVE_FAILURES:
-                raise DefinitivePortfolioError(exc.code()) from exc
-            if exc.code() not in RETRYABLE or attempt == MAX_ATTEMPTS:
-                return None
-            time.sleep(delay)
-            delay *= 2
-
-
 def _schedule_outbox_retry(event: OutboxEvent, attempts: int, error_msg: str) -> None:
     delay = min(
         OUTBOX_RETRY_MAX_SECONDS,
@@ -359,94 +332,40 @@ def _mark_outbox_published(event: OutboxEvent) -> None:
     event.last_error = None
 
 
-def _deliver_outbox_event(event_id: str, order_id: str, payload: dict, attempts: int) -> None:
-    rid = payload.get("request_id") or f"outbox-{event_id}"
+def _publish_outbox_event(producer, event_id: str, order_id: str, payload: dict, request_id: str, attempts: int) -> None:
+    rid = request_id or f"outbox-{event_id}"
     token = request_id_var.set(rid)
     try:
         try:
-            res = apply_on_portfolio_payload(payload)
-            rpc_error_code: str | None = None
-        except DefinitivePortfolioError as exc:
-            res = None
-            rpc_error_code = exc.code.name
-
-        user_deleted_for_missing_pf = False
-        if res is not None and res.status == pb2.PORTFOLIO_NOT_FOUND:
-            try:
-                u = get_user_by_id(payload["user_id"])
-            except HTTPException:
-                u = None
-            if u is not None and (u.get("status") == "DELETED" or u.get("portfolio_deleted")):
-                user_deleted_for_missing_pf = True
+            publish_command_sync(producer, payload["user_id"], payload, rid)
+        except Exception as exc:
+            with SessionLocal() as db:
+                event = db.execute(
+                    select(OutboxEvent).where(OutboxEvent.id == event_id).with_for_update()
+                ).scalar_one_or_none()
+                if event is not None and event.status == "PENDING":
+                    _schedule_outbox_retry(event, attempts, str(exc))
+                db.commit()
+            logger.warning("order=%s publish Kafka rinviato (attempt=%d): %s", order_id, attempts, exc)
+            return
 
         with SessionLocal() as db:
-            order = db.execute(
-                select(Order).where(Order.id == order_id).with_for_update()
-            ).scalar_one_or_none()
             event = db.execute(
                 select(OutboxEvent).where(OutboxEvent.id == event_id).with_for_update()
             ).scalar_one_or_none()
-
-            if order is None:
-                if event is not None:
-                    db.delete(event)
-                db.commit()
-                return
-
-            if order.status != "PENDING":
-                if event is not None:
-                    _mark_outbox_published(event)
-                db.commit()
-                return
-
-            if rpc_error_code is not None:
-                order.status = "REJECTED"
-                order.reason = f"PORTFOLIO_RPC_{rpc_error_code}"
-                if event is not None:
-                    _mark_outbox_published(event)
-                db.commit()
-                logger.info("order=%s -> REJECTED %s", order.id, order.reason)
-                return
-
-            if res is None:
-                if event is not None:
-                    _schedule_outbox_retry(event, attempts, "portfolio gRPC temporaneamente non disponibile")
-                db.commit()
-                logger.warning("order=%s consegna rinviata (attempt=%d)", order.id, attempts)
-                return
-
-            if res.status == pb2.PORTFOLIO_NOT_FOUND and user_deleted_for_missing_pf:
-                if event is not None:
-                    db.delete(event)
-                db.delete(order)
-                db.commit()
-                logger.info("order=%s rimosso: account eliminato o portafoglio chiuso", order.id)
-                return
-
-            if res.status == pb2.APPLIED:
-                order.status, order.reason = "EXECUTED", None
-            else:
-                order.status, order.reason = "REJECTED", pb2.Status.Name(res.status)
-
-            if event is not None:
+            if event is not None and event.status == "PENDING":
                 _mark_outbox_published(event)
             db.commit()
-            logger.info(
-                "order=%s -> %s %s (replayed=%s)",
-                order.id,
-                order.status,
-                order.reason or "",
-                res.replayed,
-            )
+        logger.info("order=%s pubblicato su orders.commands (key=%s)", order_id, payload["user_id"])
     finally:
         request_id_var.reset(token)
 
 
-def process_outbox_batch(batch_size: int = OUTBOX_BATCH_SIZE) -> int:
-    """Esegue il lease e la consegna idempotente di un lotto di eventi outbox PENDING."""
+def process_outbox_batch(producer, batch_size: int = OUTBOX_BATCH_SIZE) -> int:
+    """Esegue il lease e la pubblicazione affidabile su Kafka degli eventi outbox PENDING."""
     now = _utcnow()
     lease_until = now + timedelta(seconds=OUTBOX_LEASE_SECONDS)
-    claimed: list[tuple[str, str, dict, int]] = []
+    claimed: list[tuple[str, str, dict, str, int]] = []
 
     with SessionLocal() as db:
         rows = db.execute(
@@ -462,11 +381,11 @@ def process_outbox_batch(batch_size: int = OUTBOX_BATCH_SIZE) -> int:
         for ev in rows:
             ev.attempts += 1
             ev.next_attempt_at = lease_until
-            claimed.append((ev.id, ev.order_id, dict(ev.payload), ev.attempts))
+            claimed.append((ev.id, ev.order_id, dict(ev.payload), ev.request_id or "", ev.attempts))
         db.commit()
 
-    for event_id, order_id, payload, attempts in claimed:
-        _deliver_outbox_event(event_id, order_id, payload, attempts)
+    for event_id, order_id, payload, request_id, attempts in claimed:
+        _publish_outbox_event(producer, event_id, order_id, payload, request_id, attempts)
 
     return len(claimed)
 
@@ -573,10 +492,12 @@ def create_order(
         price=price,
         price_date=price_date,
     )
+    # X-Request-ID salvato separatamente: viaggia solo negli header Kafka, mai nel JSON body.
     outbox_event = OutboxEvent(
         id=str(uuid.uuid4()),
         order_id=key,
         event_type="OrderRequested",
+        request_id=request_id_var.get(),
         payload={
             "order_id": key,
             "user_id": user_id,
@@ -586,7 +507,6 @@ def create_order(
             "quantity": body.quantity,
             "price": str(price),
             "price_date": price_date.isoformat(),
-            "request_id": request_id_var.get(),
         },
         status="PENDING",
     )
@@ -597,8 +517,6 @@ def create_order(
         db.refresh(order)
     except IntegrityError:
         db.rollback()
-        # Richiesta concorrente con la stessa Idempotency-Key: restituisce lo stato attuale
-        # senza creare un secondo messaggio.
         existing = db.execute(
             select(Order).where(Order.id == key).with_for_update()
         ).scalar_one_or_none()

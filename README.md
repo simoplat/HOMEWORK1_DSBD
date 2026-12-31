@@ -8,8 +8,9 @@ Piattaforma a microservizi per la raccolta di prezzi giornalieri OHLCV e la simu
 |---|---|---|---|
 | `users` | `8001` (REST) | `db-users` | Registrazione, verifica esistenza e cancellazione utenti |
 | `market-data` | `8002` (REST) | `db-market-data` | Watchlist utenti, raccolta giornaliera OHLCV (Twelve Data) e query prezzi |
-| `portfolio` | `8003` (REST), `50051` (gRPC) | `db-portfolio` | Apertura/consultazione portafoglio e applicazione ordini (`ApplyOrder` gRPC) |
-| `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), prezzo solo-DB con circuit breaker, transactional outbox e relay verso `portfolio` |
+| `portfolio` | `8003` (REST) | `db-portfolio` | Apertura/consultazione portafoglio e consumer Kafka (`orders.commands` → `orders.results`) |
+| `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), prezzo solo-DB con circuit breaker, outbox relay su `orders.commands` e consumer esiti su `orders.results` |
+| `kafka` | `9092` (interno) | `kafka-data` | Broker Apache Kafka in modalita' KRaft (`orders.commands` e `orders.results`, 3 partizioni ciascuno, creati da `kafka-init`) |
 
 ## Avvio rapido
 
@@ -77,7 +78,21 @@ Prima di accettare un `BUY` o `SELL`, `orders` controlla prima la `Idempotency-K
 - **Prezzo `stale`**: risposta `503` con header `Retry-After`, senza salvare l'ordine (aggiornamento demandato allo scheduler / `POST /collect`). Anche questo esito **non** apre il breaker.
 - **Prezzo valido e fresco**: `Order` (`PENDING`, `price` e `price_date` fissati) e `OutboxEvent` vengono salvati nella stessa transazione e `POST /orders` risponde `202 Accepted` con `Location: /orders/{id}`.
 
-Un relay background in `orders` preleva gli eventi `outbox_events` (`SELECT ... FOR UPDATE SKIP LOCKED` con lease e backoff esponenziale) e li consegna idempotentemente a `portfolio` via gRPC `ApplyOrder`, garantendo l'**invariante 4** anche in caso di arresto e riavvio di `orders` o `portfolio`.
+Un relay background in `orders` preleva gli eventi `outbox_events` (`SELECT ... FOR UPDATE SKIP LOCKED` con lease e backoff esponenziale) e li pubblica su Kafka (`orders.commands`, `acks=all`, `enable.idempotence=true`, chiave `user_id`, header `X-Request-ID`). Il servizio `portfolio` (consumer group `portfolio`) applica l'ordine in modo idempotente tramite `applied_orders`, pubblica l'esito su `orders.results` (chiave `user_id`, header `X-Request-ID`) e committa l'offset solo dopo l'ack del broker. Il consumer group `orders` aggiorna quindi `Order.status` a `EXECUTED` o `REJECTED` e committa l'offset dopo il commit DB, garantendo l'**invariante 4** anche in caso di arresto e riavvio di `orders`, `portfolio` o Kafka.
+
+## Integrazione Kafka
+
+| Aspetto | Configurazione |
+|---|---|
+| Broker | `apache/kafka:latest` in modalita' KRaft single-node con volume persistente `kafka-data` (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`) |
+| Creazione topic | Container one-shot `kafka-init` (`orders.commands` e `orders.results`, `3` partizioni, `replication-factor=1`) |
+| Chiave di partizionamento | `user_id` (mantiene l'ordine di pubblicazione per ciascun portafoglio) |
+| Consumer groups | `portfolio` (su `orders.commands`) e `orders` (su `orders.results`) |
+| Header di tracciamento | `X-Request-ID` solo negli header Kafka (non duplicato nel body JSON) |
+| Messaggi malformati | Log dell'errore e commit dell'offset (nessun topic DLQ, nessuna partizione bloccata) |
+| Errori transitori (`users`/DB/Kafka) | Nessun commit dell'offset, `seek` sullo stesso offset e retry con backoff esponenziale |
+| Payload `orders.commands` | `{order_id, user_id, user_email, symbol, side, quantity, price, price_date}` |
+| Payload `orders.results` | `{order_id, user_id, symbol, side, quantity, price, price_date, status, cash, position_quantity, replayed, message}` |
 
 ## Circuit Breaker (`pybreaker`)
 
