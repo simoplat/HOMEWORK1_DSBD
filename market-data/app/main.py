@@ -7,6 +7,7 @@ DELETE /watchlist/by-id/{user_id}        Elimina l'intera watchlist di un user_i
 DELETE /watchlist/by-id/{user_id}/{symbol} Rimuove un simbolo dalla watchlist
 GET    /watchlist/by-id/{user_id}        Restituisce la watchlist dell'identita' esatta
 GET    /prices/{symbol}/latest           Ultima chiusura OHLCV + data + stale + ultima raccolta riuscita
+GET    /internal/prices/{symbol}/latest  Ultima chiusura solo-DB (uso interno orders, mai chiamate esterne)
 GET    /prices/{symbol}/history          Storico recente (default 30 giorni)
 GET    /prices/{symbol}/average          Media delle chiusure degli ultimi N giorni
 POST   /collect                          Avvia manualmente la raccolta giornaliera
@@ -427,6 +428,37 @@ def create_app(
             raise HTTPException(status_code=404, detail="Simbolo non presente nella watchlist dell'utente")
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+    @application.get("/internal/prices/{symbol}/latest", response_model=LatestPriceResponse)
+    def get_internal_latest_price(
+        symbol: str,
+        db: Session = Depends(get_db),
+        collector: PriceCollector = Depends(get_collector_dep),
+    ):
+        """Endpoint interno solo-DB per orders: nessuna chiamata verso Twelve Data."""
+        sym = symbol.upper().strip()
+        symbol_state = db.get(SymbolState, sym)
+        if symbol_state is not None and symbol_state.status == "invalid":
+            raise HTTPException(status_code=404, detail=f"Simbolo '{sym}' inesistente")
+        row = db.execute(
+            select(Price).where(Price.symbol == sym).order_by(Price.date.desc()).limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Nessun prezzo disponibile per {sym}")
+
+        stale, last_success_at, expected_date = _compute_staleness(db, sym, row.date, collector)
+        return LatestPriceResponse(
+            symbol=row.symbol,
+            date=row.date,
+            open=row.open,
+            high=row.high,
+            low=row.low,
+            close=row.close,
+            volume=row.volume,
+            stale=stale,
+            expected_market_date=expected_date,
+            last_successful_collection=last_success_at,
+        )
+
     @application.get("/prices/{symbol}/latest", response_model=LatestPriceResponse)
     def get_latest_price(
         symbol: str,
@@ -652,6 +684,7 @@ def create_app(
             expected_market_date=expected_date,
             outdated_symbols=outdated,
             credit_usage=credit_status,
+            provider_breaker_state=collector.td_client.breaker_state,
         )
 
     return application

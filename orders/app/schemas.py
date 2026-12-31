@@ -23,6 +23,7 @@ class OrderOut(BaseModel):
     quantity: int
     status: str
     reason: str | None
-    price: Decimal | None
-    price_date: date | None
+    price: Decimal
+    price_date: date
     created_at: datetime
+    updated_at: datetime

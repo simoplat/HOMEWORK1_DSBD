@@ -7,3 +7,4 @@ httpx==0.29.0
 grpcio==1.86.0
 grpcio-tools==1.86.0
 protobuf>=7.36.2,<8.0
+pybreaker>=1.4.0,<2.0

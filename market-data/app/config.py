@@ -56,6 +56,9 @@ class Settings:
     twelve_data_retry_max_delay: float = 30.0
     twelve_data_rate_limit_wait_seconds: float = 61.0
     twelve_data_history_days: int = 30
+    td_cb_fail_max: int = 3
+    td_cb_reset_timeout: int = 60
+    td_cb_success_threshold: int = 2
 
     users_service_url: str = "http://users:8001"
     http_timeout: float = 3.0
@@ -118,6 +121,9 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
             twelve_data_retry_max_delay=_get_float("TWELVE_DATA_RETRY_MAX_DELAY", 30.0),
             twelve_data_rate_limit_wait_seconds=_get_float("TWELVE_DATA_RATE_LIMIT_WAIT_SECONDS", 61.0),
             twelve_data_history_days=_get_int("TWELVE_DATA_HISTORY_DAYS", 30, minimum=1),
+            td_cb_fail_max=_get_int("TD_CB_FAIL_MAX", 3, minimum=1),
+            td_cb_reset_timeout=_get_int("TD_CB_RESET_TIMEOUT", 60, minimum=1),
+            td_cb_success_threshold=_get_int("TD_CB_SUCCESS_THRESHOLD", 2, minimum=1),
             users_service_url=os.getenv("USERS_SERVICE_URL", "http://users:8001").rstrip("/"),
             http_timeout=_get_float("HTTP_TIMEOUT", 3.0),
             max_attempts=_get_int("MAX_ATTEMPTS", 3, minimum=1),

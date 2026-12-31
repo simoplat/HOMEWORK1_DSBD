@@ -9,7 +9,7 @@ Piattaforma a microservizi per la raccolta di prezzi giornalieri OHLCV e la simu
 | `users` | `8001` (REST) | `db-users` | Registrazione, verifica esistenza e cancellazione utenti |
 | `market-data` | `8002` (REST) | `db-market-data` | Watchlist utenti, raccolta giornaliera OHLCV (Twelve Data) e query prezzi |
 | `portfolio` | `8003` (REST), `50051` (gRPC) | `db-portfolio` | Apertura/consultazione portafoglio e applicazione ordini (`ApplyOrder` gRPC) |
-| `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), lettura prezzo, esecuzione/rifiuto |
+| `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), prezzo solo-DB con circuit breaker, transactional outbox e relay verso `portfolio` |
 
 ## Avvio rapido
 
@@ -42,8 +42,8 @@ curl -X POST http://localhost:8002/watchlist -H "Content-Type: application/json"
 # 3. Apri portafoglio (10.000 USD)
 curl -X POST http://localhost:8003/portfolios -H "Content-Type: application/json" -d '{"user_id":"<USER_ID>","email":"mario@example.com"}'
 
-# 4. Invia ordine BUY (ripetibile con la stessa Idempotency-Key senza doppio addebito)
-curl -X POST http://localhost:8004/orders \
+# 4. Invia ordine BUY (202 Accepted con prezzo fissato e relay asincrono; replay con stessa Idempotency-Key restituisce 202 se PENDING o 200 se EXECUTED/REJECTED)
+curl -i -X POST http://localhost:8004/orders \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 11111111-1111-4111-8111-111111111111" \
   -d '{"user_id":"<USER_ID>","user_email":"mario@example.com","symbol":"AAPL","side":"BUY","quantity":2}'
@@ -70,11 +70,25 @@ curl -X POST http://localhost:8001/users -H "Content-Type: application/json" -d 
 
 La raccolta automatica opera dal lunedi' al venerdi' e usa il calendario NYSE (`exchange-calendars`) per saltare anche le festivita' di borsa senza consumare crediti. Una risposta senza una barra per l'ultima sessione attesa non viene trattata come festivita': il simbolo resta stale e appare in `/status` come `missing_market_session`. La raccolta continua a interrogare i simboli distinti presenti nelle watchlist, indipendentemente dal numero di utenti che seguono ciascun simbolo.
 
-Prima di eseguire un BUY o SELL, `orders` interroga `market-data` con `refresh_if_stale=true`: il provider viene chiamato solo se il dato salvato e' stale. Se il refresh non e' riuscito o non restituisce la sessione attesa, l'ordine resta `PENDING` e puo' essere riprovato con la stessa `Idempotency-Key`; il prezzo non viene fissato finche' non e' valido.
+Prima di accettare un `BUY` o `SELL`, `orders` controlla prima la `Idempotency-Key` localmente in `db-orders` (cosi' un replay funziona anche se `users` o `market-data` sono giu', restituendo `202` se `PENDING` o `200` se `EXECUTED`/`REJECTED`, senza nuovi messaggi). Per un nuovo ordine interroga l'endpoint interno solo-DB `GET /internal/prices/{symbol}/latest` di `market-data` (nessun `refresh_if_stale` e nessuna chiamata verso Twelve Data), protetto da timeout breve (`MARKET_DATA_TIMEOUT`, default `3` s) e circuit breaker `pybreaker`:
 
-Il servizio `orders` usa `MARKET_DATA_TIMEOUT` (default `90` secondi) per questa richiesta potenzialmente piu' lenta e la esegue una sola volta per tentativo, evitando refresh duplicati mentre l'ordine resta riprovabile.
+- **`market-data` irraggiungibile / timeout / `5xx` / breaker aperto**: risposta `503` con header `Retry-After`, senza salvare l'ordine.
+- **Nessun prezzo (`404`) o prezzo invalido**: risposta `422` (`NO_PRICE` / `INVALID_PRICE`), senza salvare l'ordine (la `Idempotency-Key` resta riusabile). Questi esiti **non** aprono il breaker.
+- **Prezzo `stale`**: risposta `503` con header `Retry-After`, senza salvare l'ordine (aggiornamento demandato allo scheduler / `POST /collect`). Anche questo esito **non** apre il breaker.
+- **Prezzo valido e fresco**: `Order` (`PENDING`, `price` e `price_date` fissati) e `OutboxEvent` vengono salvati nella stessa transazione e `POST /orders` risponde `202 Accepted` con `Location: /orders/{id}`.
 
-Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambiguo può significare che il portafoglio ha già applicato l'ordine. Il servizio `orders` effettua alcuni retry gRPC interni, ma se l'esito resta ambiguo non avvia una riconciliazione automatica: il recupero richiede che il client ripeta la richiesta `POST /orders` con la stessa `Idempotency-Key` e lo stesso payload. In quel caso `portfolio` restituisce l'esito già registrato e `orders` aggiorna lo stato. Se il client non riprova, l'ordine può restare `PENDING` in `orders` anche se è già stato applicato in `portfolio`, lasciando i due servizi disallineati. Gli ordini vengono comunque eliminati quando si cancellano gli ordini dell'utente.
+Un relay background in `orders` preleva gli eventi `outbox_events` (`SELECT ... FOR UPDATE SKIP LOCKED` con lease e backoff esponenziale) e li consegna idempotentemente a `portfolio` via gRPC `ApplyOrder`, garantendo l'**invariante 4** anche in caso di arresto e riavvio di `orders` o `portfolio`.
+
+## Circuit Breaker (`pybreaker`)
+
+| Chiamata protetta | Libreria | Apertura (`fail_max`) | Durata aperto (`reset_timeout`) | Chiusura (`success_threshold`) | Errori che aprono il breaker | Comportamento a breaker aperto |
+|---|---|---|---|---|---|---|
+| `orders` → `market-data` (`GET /internal/prices/{symbol}/latest`) | `pybreaker` | `5` fallimenti consecutivi (`MD_CB_FAIL_MAX`) | `30 s` (`MD_CB_RESET_TIMEOUT`) | `2` successi consecutivi in `HALF_OPEN` (`MD_CB_SUCCESS_THRESHOLD`) | Rete, timeout (`MARKET_DATA_TIMEOUT=3s`) e HTTP `5xx` dopo eventuali `MARKET_DATA_MAX_ATTEMPTS` | Fail-fast immediato: `503` con `Retry-After` residuo, nessun ordine salvato |
+| `market-data` → Twelve Data (`GET /time_series`) | `pybreaker` | `3` chiamate esaurite consecutive (`TD_CB_FAIL_MAX`) | `60 s` (`TD_CB_RESET_TIMEOUT`) | `2` successi consecutivi in `HALF_OPEN` (`TD_CB_SUCCESS_THRESHOLD`) | Timeout, rete, HTTP `>=500` o errore TD `>=500` solo **dopo** l'esaurimento di `TWELVE_DATA_MAX_RETRIES` | Fail-fast immediato (senza consumare token del rate limiter): ritorna `fatal_error="circuit_breaker_open"`, interrompe la raccolta corrente e risponde `503` su `watchlist`/refresh pubblici; gli ordini continuano a leggere il DB locale finche' i prezzi sono freschi |
+
+Non aprono i breaker: `404` / simbolo inesistente, prezzo `stale`, errori `4xx` permanenti, `401`/`403` auth e `429` quota/rate limit (gestiti dal rate limiter o da `fatal_error="auth_error"` / `daily_quota_exhausted`).
+
+Stati esposti: `market_data_breaker` in `GET /health` di `orders`, e `provider_breaker_state` in `GET /status` di `market-data`.
 
 ### Variabili d'ambiente (`market-data`)
 
@@ -97,6 +111,7 @@ Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambigu
 | `MARKET_TIMEZONE` | `America/New_York` | Fuso orario di borsa per date e pianificazione |
 | `COLLECTION_HOUR` / `COLLECTION_MINUTE` | `17` / `0` | Orario raccolta giornaliera primaria (`America/New_York`) |
 | `RETRY_COLLECTION_HOUR` / `RETRY_COLLECTION_MINUTE` | `20` / `0` | Secondo tentativo giornaliero, eseguito solo se la raccolta precedente non ha completato tutti i simboli |
+| `TD_CB_FAIL_MAX` / `TD_CB_RESET_TIMEOUT` / `TD_CB_SUCCESS_THRESHOLD` | `3` / `60` / `2` | Soglie del circuit breaker `pybreaker` verso Twelve Data |
 | `ENABLE_SCHEDULER` | `true` | Abilita APScheduler e la raccolta di recupero allo startup |
 
 ### Endpoint principali (`market-data`, porta `8002`)
@@ -106,6 +121,7 @@ Gli ordini `PENDING` non vengono eliminati automaticamente: un esito gRPC ambigu
 | `POST /watchlist` | Verifica il simbolo e ne recupera lo storico iniziale prima di inserirlo (`201` se valido; `422` se inesistente/senza dati o se il budget giornaliero verrebbe superato; `503` se non è possibile verificarlo; nessun costo aggiuntivo se già verificato e seguito da altri utenti) |
 | `GET /watchlist/{email}` / `GET /watchlist/by-id/{user_id}` | Restituisce i simboli seguiti dall'utente |
 | `DELETE /watchlist/by-id/{user_id}` / `/{symbol}` | Rimuove la watchlist o un singolo simbolo |
+| `GET /internal/prices/{symbol}/latest` | Endpoint interno solo-DB usato da `orders` (zero chiamate verso Twelve Data): `200` con `stale` e `expected_market_date`, `404` se assente o `invalid` |
 | `GET /prices/{symbol}/latest` | Restituisce l'ultima chiusura OHLCV, `date`, `expected_market_date`, `stale` e `last_successful_collection`. La freschezza e' valutata per simbolo rispetto all'ultima sessione attesa NYSE, non rispetto all'ultima data globale o all'esito di un altro simbolo. Se `stale=true`, `?refresh_if_stale=true` tenta un aggiornamento mirato da Twelve Data; se non arriva un prezzo valido per la sessione attesa risponde `503`. Se il simbolo non ha prezzi, recupera lo storico iniziale senza aggiungerlo alla watchlist. |
 | `GET /prices/{symbol}/history?days=30` | Storico giornaliero recente |
 | `GET /prices/{symbol}/average?days=N` | Media delle ultime `N` chiusure |

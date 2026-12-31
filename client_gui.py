@@ -209,8 +209,14 @@ PAGE = """<!doctype html>
           formatted = raw ? JSON.stringify(data, null, 2) : "(vuoto)";
         } catch (_) {}
         const responseId = response.headers.get("X-Request-ID") || requestId;
+        const locationHeader = response.headers.get("Location");
+        const retryAfter = response.headers.get("Retry-After");
+        const extraHeaders = [];
+        if (locationHeader) extraHeaders.push(`Location=${locationHeader}`);
+        if (retryAfter) extraHeaders.push(`Retry-After=${retryAfter}s`);
+        const extraSuffix = extraHeaders.length ? ` | ${extraHeaders.join(", ")}` : "";
         if (display) {
-          showResult(`${method} /${path} -> ${response.status} (rid=${responseId})`, formatted);
+          showResult(`${method} /${path} -> ${response.status} (rid=${responseId}${extraSuffix})`, formatted);
         }
         return { status: response.status, data };
       } catch (error) {
@@ -484,6 +490,10 @@ class ClientHandler(BaseHTTPRequestHandler):
         request_id = headers.get("X-Request-ID")
         if request_id:
             self.send_header("X-Request-ID", request_id)
+        for passthrough in ("Location", "Retry-After"):
+            value = headers.get(passthrough)
+            if value:
+                self.send_header(passthrough, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:

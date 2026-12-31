@@ -78,3 +78,4 @@ class MarketDataStatusResponse(BaseModel):
     expected_market_date: date
     outdated_symbols: list[OutdatedSymbolInfo]
     credit_usage: CreditUsageStatus
+    provider_breaker_state: str | None = None

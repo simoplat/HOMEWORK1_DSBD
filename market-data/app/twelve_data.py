@@ -6,17 +6,50 @@ import math
 import random
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 import httpx
+import pybreaker
 
 from .config import Settings
 from .rate_limiter import TokenBucket
 
 logger = logging.getLogger("market-data.twelvedata")
+
+
+class _TwelveDataTransientError(RuntimeError):
+    """Errore transitorio esauriti i retry: alimenta il circuit breaker verso Twelve Data."""
+
+    def __init__(self, result: "BatchFetchResult") -> None:
+        self.result = result
+        super().__init__(result.error_message or "Errore transitorio Twelve Data")
+
+
+class _BreakerLogListener(pybreaker.CircuitBreakerListener):
+    def state_change(self, cb, old_state, new_state):
+        logger.warning(
+            "Circuit breaker %s: %s -> %s (fail_counter=%d)",
+            cb.name,
+            old_state.name,
+            new_state.name,
+            cb.fail_counter,
+        )
+
+
+def _remaining_reset_seconds(breaker: pybreaker.CircuitBreaker) -> int:
+    opened_at = getattr(breaker._state_storage, "opened_at", None)
+    if opened_at is None:
+        return max(1, int(math.ceil(breaker.reset_timeout)))
+    now = (
+        datetime.now(timezone.utc)
+        if opened_at.tzinfo is not None
+        else datetime.now(timezone.utc).replace(tzinfo=None)
+    )
+    elapsed = (now - opened_at).total_seconds()
+    return max(1, int(math.ceil(breaker.reset_timeout - elapsed)))
 
 
 @dataclass(frozen=True)
@@ -141,6 +174,7 @@ class TwelveDataClient:
         http_client: httpx.Client | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
+        circuit_breaker: pybreaker.CircuitBreaker | None = None,
     ) -> None:
         self.settings = settings
         self.rate_limiter = rate_limiter or TokenBucket(
@@ -150,6 +184,17 @@ class TwelveDataClient:
         self._external_client = http_client
         self._sleep = sleep_fn
         self._rng = rng or random.Random()
+        self.circuit_breaker = circuit_breaker or pybreaker.CircuitBreaker(
+            fail_max=settings.td_cb_fail_max,
+            reset_timeout=settings.td_cb_reset_timeout,
+            success_threshold=settings.td_cb_success_threshold,
+            listeners=[_BreakerLogListener()],
+            name="twelve-data",
+        )
+
+    @property
+    def breaker_state(self) -> str:
+        return self.circuit_breaker.current_state
 
     def _log_call(
         self,
@@ -301,6 +346,41 @@ class TwelveDataClient:
             "apikey": self.settings.twelve_data_api_key,
         }
 
+        try:
+            return self.circuit_breaker.call(
+                self._fetch_time_series_with_retries,
+                clean_symbols,
+                credits_needed,
+                params,
+            )
+        except pybreaker.CircuitBreakerError:
+            retry_after = _remaining_reset_seconds(self.circuit_breaker)
+            msg = f"Circuit breaker Twelve Data aperto; riprovare tra {retry_after}s"
+            self._log_call(
+                symbols=clean_symbols,
+                outcome="circuit_breaker_open",
+                credits_consumed=0,
+                attempt=0,
+                detail=msg,
+            )
+            return BatchFetchResult(
+                per_symbol={
+                    sym: SymbolFetchResult(symbol=sym, status="error", error=msg)
+                    for sym in clean_symbols
+                },
+                credits_consumed=0,
+                fatal_error="circuit_breaker_open",
+                error_message=msg,
+            )
+        except _TwelveDataTransientError as exc:
+            return exc.result
+
+    def _fetch_time_series_with_retries(
+        self,
+        clean_symbols: list[str],
+        credits_needed: int,
+        params: dict[str, str],
+    ) -> BatchFetchResult:
         max_retries = self.settings.twelve_data_max_retries
         rate_limit_waits = 0
         max_rate_limit_waits = max_retries
@@ -325,14 +405,16 @@ class TwelveDataClient:
                 if transient_attempt < max_retries:
                     self._sleep(self._backoff_delay(transient_attempt))
                     continue
-                return BatchFetchResult(
-                    per_symbol={
-                        sym: SymbolFetchResult(symbol=sym, status="error", error=f"Timeout Twelve Data: {type(exc).__name__}")
-                        for sym in clean_symbols
-                    },
-                    credits_consumed=0,
-                    error_message="Timeout persistente su Twelve Data",
-                )
+                raise _TwelveDataTransientError(
+                    BatchFetchResult(
+                        per_symbol={
+                            sym: SymbolFetchResult(symbol=sym, status="error", error=f"Timeout Twelve Data: {type(exc).__name__}")
+                            for sym in clean_symbols
+                        },
+                        credits_consumed=0,
+                        error_message="Timeout persistente su Twelve Data",
+                    )
+                ) from exc
             except httpx.HTTPError as exc:
                 transient_attempt += 1
                 self._log_call(
@@ -345,14 +427,16 @@ class TwelveDataClient:
                 if transient_attempt < max_retries:
                     self._sleep(self._backoff_delay(transient_attempt))
                     continue
-                return BatchFetchResult(
-                    per_symbol={
-                        sym: SymbolFetchResult(symbol=sym, status="error", error=f"Errore rete Twelve Data: {type(exc).__name__}")
-                        for sym in clean_symbols
-                    },
-                    credits_consumed=0,
-                    error_message="Errore di rete persistente su Twelve Data",
-                )
+                raise _TwelveDataTransientError(
+                    BatchFetchResult(
+                        per_symbol={
+                            sym: SymbolFetchResult(symbol=sym, status="error", error=f"Errore rete Twelve Data: {type(exc).__name__}")
+                            for sym in clean_symbols
+                        },
+                        credits_consumed=0,
+                        error_message="Errore di rete persistente su Twelve Data",
+                    )
+                ) from exc
 
             try:
                 payload = resp.json()
@@ -371,13 +455,15 @@ class TwelveDataClient:
                 if transient_attempt < max_retries:
                     self._sleep(self._backoff_delay(transient_attempt))
                     continue
-                return BatchFetchResult(
-                    per_symbol={
-                        sym: SymbolFetchResult(symbol=sym, status="error", error=f"HTTP {resp.status_code} da Twelve Data")
-                        for sym in clean_symbols
-                    },
-                    credits_consumed=0,
-                    error_message=f"HTTP {resp.status_code} persistente da Twelve Data",
+                raise _TwelveDataTransientError(
+                    BatchFetchResult(
+                        per_symbol={
+                            sym: SymbolFetchResult(symbol=sym, status="error", error=f"HTTP {resp.status_code} da Twelve Data")
+                            for sym in clean_symbols
+                        },
+                        credits_consumed=0,
+                        error_message=f"HTTP {resp.status_code} persistente da Twelve Data",
+                    )
                 )
 
             if not isinstance(payload, dict):
@@ -489,13 +575,15 @@ class TwelveDataClient:
                     if transient_attempt < max_retries:
                         self._sleep(self._backoff_delay(transient_attempt))
                         continue
-                    return BatchFetchResult(
-                        per_symbol={
-                            sym: SymbolFetchResult(symbol=sym, status="error", error=top_message or f"Errore {effective_code}")
-                            for sym in clean_symbols
-                        },
-                        credits_consumed=0,
-                        error_message=top_message or f"Errore {effective_code} persistente",
+                    raise _TwelveDataTransientError(
+                        BatchFetchResult(
+                            per_symbol={
+                                sym: SymbolFetchResult(symbol=sym, status="error", error=top_message or f"Errore {effective_code}")
+                                for sym in clean_symbols
+                            },
+                            credits_consumed=0,
+                            error_message=top_message or f"Errore {effective_code} persistente",
+                        )
                     )
 
                 # Altro errore permanente (400/404/414/422) senza retry
