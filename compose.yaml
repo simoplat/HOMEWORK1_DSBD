@@ -165,8 +165,8 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_COMMANDS_TOPIC:-orders.commands} --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_RESULTS_TOPIC:-orders.results} --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_COMMANDS_TOPIC:-orders.commands} --partitions ${KAFKA_TOPIC_PARTITIONS:-4} --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ${KAFKA_RESULTS_TOPIC:-orders.results} --partitions ${KAFKA_TOPIC_PARTITIONS:-4} --replication-factor 1
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
     restart: "no"
 

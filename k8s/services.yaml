@@ -148,7 +148,7 @@ metadata:
   name: portfolio
   namespace: paper-trading
 spec:
-  # 2 repliche nel consumer group 'portfolio' (topic con 3 partizioni).
+  # 2 repliche nel consumer group 'portfolio' (topic con 4 partizioni).
   replicas: 2
   selector:
     matchLabels:
@@ -212,7 +212,7 @@ metadata:
   namespace: paper-trading
 spec:
   # 2 repliche: outbox relay usa FOR UPDATE SKIP LOCKED e consumer group 'orders'
-  # si distribuisce sulle 3 partizioni di orders.results.
+  # si distribuisce sulle 4 partizioni di orders.results.
   replicas: 2
   selector:
     matchLabels:

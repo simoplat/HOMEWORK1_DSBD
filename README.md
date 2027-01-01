@@ -10,7 +10,7 @@ Piattaforma a microservizi per la raccolta di prezzi giornalieri OHLCV e la simu
 | `market-data` | `8002` (REST) | `db-market-data` | Watchlist utenti, raccolta giornaliera OHLCV (Twelve Data) e query prezzi |
 | `portfolio` | `8003` (REST) | `db-portfolio` | Apertura/consultazione portafoglio e consumer Kafka (`orders.commands` → `orders.results`) |
 | `orders` | `8004` (REST) | `db-orders` | Ricezione ordini idempotente (`Idempotency-Key`), prezzo solo-DB con circuit breaker, outbox relay su `orders.commands` e consumer esiti su `orders.results` |
-| `kafka` | `9092` (interno) | `kafka-data` | Broker Apache Kafka in modalita' KRaft (`orders.commands` e `orders.results`, 3 partizioni ciascuno, creati da `kafka-init`) |
+| `kafka` | `9092` (interno) | `kafka-data` | Broker Apache Kafka in modalita' KRaft (`orders.commands` e `orders.results`, 4 partizioni ciascuno, creati da `kafka-init`) |
 
 ## Avvio rapido
 
@@ -85,7 +85,7 @@ Un relay background in `orders` preleva gli eventi `outbox_events` (`SELECT ... 
 | Aspetto | Configurazione |
 |---|---|
 | Broker | `apache/kafka:latest` in modalita' KRaft single-node con volume persistente `kafka-data` (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`) |
-| Creazione topic | Container one-shot `kafka-init` (`orders.commands` e `orders.results`, `3` partizioni, `replication-factor=1`) |
+| Creazione topic | Container one-shot `kafka-init` (`orders.commands` e `orders.results`, `4` partizioni, `replication-factor=1`) |
 | Chiave di partizionamento | `user_id` (mantiene l'ordine di pubblicazione per ciascun portafoglio) |
 | Consumer groups | `portfolio` (su `orders.commands`) e `orders` (su `orders.results`) |
 | Header di tracciamento | `X-Request-ID` solo negli header Kafka (non duplicato nel body JSON) |
