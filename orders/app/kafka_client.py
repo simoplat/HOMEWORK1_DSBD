@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import uuid
+from datetime import datetime, timezone
 from typing import Callable
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer, TopicPartition
@@ -15,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from .database import SessionLocal
+from .metrics import ORDERS_TOTAL, ORDER_PROCESSING_DURATION_SECONDS
 from .models import Order, OutboxEvent
 from .request_id import request_id_var
 
@@ -184,7 +186,16 @@ class OrdersResultConsumer:
                 order.status, order.reason = "EXECUTED", None
             else:
                 order.status, order.reason = "REJECTED", status
+            created_at = order.created_at
+            final_status = order.status
             db.commit()
+            ORDERS_TOTAL.labels(status=final_status).inc()
+            if created_at is not None:
+                now = datetime.now(timezone.utc)
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                duration = max(0.0, (now - created_at).total_seconds())
+                ORDER_PROCESSING_DURATION_SECONDS.observe(duration)
             logger.info(
                 "order=%s -> %s %s (replayed=%s)",
                 order.id,

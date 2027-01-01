@@ -8,3 +8,4 @@ httpx==0.29.0
 apscheduler==3.11.3
 exchange-calendars==4.13.4
 pybreaker>=1.4.0,<2.0
+prometheus-client>=0.21.0,<1.0

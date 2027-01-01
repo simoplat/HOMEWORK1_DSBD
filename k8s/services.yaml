@@ -1,0 +1,257 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: users
+  namespace: paper-trading
+spec:
+  selector:
+    app: users
+  ports:
+    - name: http
+      port: 8001
+      targetPort: 8001
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: users
+  namespace: paper-trading
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: users
+  template:
+    metadata:
+      labels:
+        app: users
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8001"
+    spec:
+      containers:
+        - name: users
+          image: users:1.2
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8001
+          envFrom:
+            - configMapRef:
+                name: app-config
+          env:
+            - name: USERS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: USERS_DB_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql+psycopg://$(USERS_DB_USER):$(USERS_DB_PASSWORD)@db-users:5432/$(USERS_DB_NAME)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: market-data
+  namespace: paper-trading
+spec:
+  selector:
+    app: market-data
+  ports:
+    - name: http
+      port: 8002
+      targetPort: 8002
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: market-data
+  namespace: paper-trading
+spec:
+  # Una sola replica: lo scheduler APScheduler interno gira in-process e
+  # replicarlo duplicherebbe le raccolte giornaliere verso Twelve Data.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: market-data
+  template:
+    metadata:
+      labels:
+        app: market-data
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8002"
+    spec:
+      containers:
+        - name: market-data
+          image: market-data:1.2
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8002
+          envFrom:
+            - configMapRef:
+                name: app-config
+          env:
+            - name: MARKET_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: MARKET_DB_PASSWORD
+            - name: TWELVE_DATA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: TWELVE_DATA_API_KEY
+            - name: DATABASE_URL
+              value: "postgresql+psycopg://$(MARKET_DB_USER):$(MARKET_DB_PASSWORD)@db-market-data:5432/$(MARKET_DB_NAME)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 20
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: portfolio
+  namespace: paper-trading
+spec:
+  selector:
+    app: portfolio
+  ports:
+    - name: http
+      port: 8003
+      targetPort: 8003
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portfolio
+  namespace: paper-trading
+spec:
+  # 2 repliche nel consumer group 'portfolio' (topic con 3 partizioni).
+  replicas: 2
+  selector:
+    matchLabels:
+      app: portfolio
+  template:
+    metadata:
+      labels:
+        app: portfolio
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8003"
+    spec:
+      containers:
+        - name: portfolio
+          image: portfolio:1.2
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8003
+          envFrom:
+            - configMapRef:
+                name: app-config
+          env:
+            - name: PORTFOLIO_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: PORTFOLIO_DB_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql+psycopg://$(PORTFOLIO_DB_USER):$(PORTFOLIO_DB_PASSWORD)@db-portfolio:5432/$(PORTFOLIO_DB_NAME)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 20
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  namespace: paper-trading
+spec:
+  selector:
+    app: orders
+  ports:
+    - name: http
+      port: 8004
+      targetPort: 8004
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: paper-trading
+spec:
+  # 2 repliche: outbox relay usa FOR UPDATE SKIP LOCKED e consumer group 'orders'
+  # si distribuisce sulle 3 partizioni di orders.results.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8004"
+    spec:
+      containers:
+        - name: orders
+          image: orders:1.2
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8004
+          envFrom:
+            - configMapRef:
+                name: app-config
+          env:
+            - name: ORDERS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: ORDERS_DB_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql+psycopg://$(ORDERS_DB_USER):$(ORDERS_DB_PASSWORD)@db-orders:5432/$(ORDERS_DB_NAME)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 20
+            periodSeconds: 20

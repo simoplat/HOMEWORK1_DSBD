@@ -37,6 +37,7 @@ import httpx
 import pybreaker
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -45,6 +46,11 @@ from sqlalchemy.orm import Session
 
 from .database import SessionLocal, get_db, init_db
 from .kafka_client import OrdersResultConsumer, create_producer, publish_command_sync
+from .metrics import (
+    CIRCUIT_BREAKER_OPEN_TOTAL,
+    ORDERS_TOTAL,
+    record_breaker_state,
+)
 from .models import Order, OrderUserLifecycle, OutboxEvent
 from .request_id import request_id_var, setup_logging
 from .schemas import OrderCreate, OrderOut
@@ -86,6 +92,9 @@ class _MarketDataUnavailableError(RuntimeError):
 
 class _BreakerLogListener(pybreaker.CircuitBreakerListener):
     def state_change(self, cb, old_state, new_state):
+        record_breaker_state(cb.name, new_state.name)
+        if new_state.name == "open":
+            CIRCUIT_BREAKER_OPEN_TOTAL.labels(name=cb.name).inc()
         logger.warning(
             "Circuit breaker %s: %s -> %s (fail_counter=%d)",
             cb.name,
@@ -123,6 +132,8 @@ market_data_breaker = pybreaker.CircuitBreaker(
     listeners=[_BreakerLogListener()],
     name="market-data",
 )
+record_breaker_state(market_data_breaker.name, market_data_breaker.current_state)
+CIRCUIT_BREAKER_OPEN_TOTAL.labels(name=market_data_breaker.name)
 
 _outbox_stop = threading.Event()
 _outbox_wakeup = threading.Event()
@@ -433,6 +444,11 @@ def health(db: Session = Depends(get_db)):
     return {"status": "ok", "market_data_breaker": market_data_breaker.current_state}
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/orders", response_model=OrderOut, status_code=202)
 def create_order(
     body: OrderCreate,
@@ -530,6 +546,7 @@ def create_order(
             raise HTTPException(409, "Idempotency-Key gia' usata con un payload diverso")
         return _apply_order_response(existing, response)
 
+    ORDERS_TOTAL.labels(status="PENDING").inc()
     _outbox_wakeup.set()
     return _apply_order_response(order, response)
 

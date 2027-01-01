@@ -15,6 +15,11 @@ import httpx
 import pybreaker
 
 from .config import Settings
+from .metrics import (
+    CIRCUIT_BREAKER_OPEN_TOTAL,
+    MARKET_DATA_EXTERNAL_CALLS_TOTAL,
+    record_breaker_state,
+)
 from .rate_limiter import TokenBucket
 
 logger = logging.getLogger("market-data.twelvedata")
@@ -30,6 +35,9 @@ class _TwelveDataTransientError(RuntimeError):
 
 class _BreakerLogListener(pybreaker.CircuitBreakerListener):
     def state_change(self, cb, old_state, new_state):
+        record_breaker_state(cb.name, new_state.name)
+        if new_state.name == "open":
+            CIRCUIT_BREAKER_OPEN_TOTAL.labels(name=cb.name).inc()
         logger.warning(
             "Circuit breaker %s: %s -> %s (fail_counter=%d)",
             cb.name,
@@ -191,6 +199,8 @@ class TwelveDataClient:
             listeners=[_BreakerLogListener()],
             name="twelve-data",
         )
+        record_breaker_state(self.circuit_breaker.name, self.circuit_breaker.current_state)
+        CIRCUIT_BREAKER_OPEN_TOTAL.labels(name=self.circuit_breaker.name)
 
     @property
     def breaker_state(self) -> str:
@@ -394,6 +404,7 @@ class TwelveDataClient:
             try:
                 resp = self._do_request(params)
             except httpx.TimeoutException as exc:
+                MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="failed").inc()
                 transient_attempt += 1
                 self._log_call(
                     symbols=clean_symbols,
@@ -416,6 +427,7 @@ class TwelveDataClient:
                     )
                 ) from exc
             except httpx.HTTPError as exc:
+                MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="failed").inc()
                 transient_attempt += 1
                 self._log_call(
                     symbols=clean_symbols,
@@ -444,6 +456,7 @@ class TwelveDataClient:
                 payload = None
 
             if resp.status_code >= 500:
+                MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="failed").inc()
                 transient_attempt += 1
                 self._log_call(
                     symbols=clean_symbols,
@@ -467,6 +480,7 @@ class TwelveDataClient:
                 )
 
             if not isinstance(payload, dict):
+                MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="failed").inc()
                 self._log_call(
                     symbols=clean_symbols,
                     outcome="invalid_json",
@@ -494,6 +508,7 @@ class TwelveDataClient:
             top_message = str(payload.get("message", "") or "")
 
             if top_status == "error" or resp.status_code >= 400:
+                MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="failed").inc()
                 effective_code = top_code_int or resp.status_code
 
                 if _is_auth_error(effective_code, top_message):
@@ -623,6 +638,7 @@ class TwelveDataClient:
                 )
 
             # Risposta HTTP 200 OK: puo' essere singola o batch (dizionari per simbolo)
+            MARKET_DATA_EXTERNAL_CALLS_TOTAL.labels(outcome="success").inc()
             per_symbol: dict[str, SymbolFetchResult] = {}
             is_single_payload = len(clean_symbols) == 1 and (
                 "values" in payload or "meta" in payload

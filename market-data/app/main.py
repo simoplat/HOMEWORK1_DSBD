@@ -30,6 +30,7 @@ import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import EmailStr
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import OperationalError
@@ -254,6 +255,10 @@ def create_app(
     def health(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
         return {"status": "ok"}
+
+    @application.get("/metrics", include_in_schema=False)
+    def metrics():
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @application.post(
         "/watchlist",

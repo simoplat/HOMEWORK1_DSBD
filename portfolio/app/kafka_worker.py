@@ -16,6 +16,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from .database import SessionLocal
+from .metrics import (
+    PORTFOLIO_MESSAGES_DISCARDED_DUPLICATE_TOTAL,
+    PORTFOLIO_MESSAGES_RECEIVED_TOTAL,
+)
 from .models import AppliedOrder, Portfolio, PortfolioLifecycle, Position
 from .request_id import request_id_var
 from .users_client import UsersServiceUnavailable, fetch_user_by_id
@@ -154,6 +158,7 @@ def apply_order_command(cmd: dict) -> dict:
             cash = pf.cash if pf else Decimal("0")
             held = pos.quantity if pos else 0
             logger.info("order=%s duplicato -> replay (%s)", done.order_id, done.status)
+            PORTFOLIO_MESSAGES_DISCARDED_DUPLICATE_TOTAL.inc()
             return _build_result(cmd, status=done.status, cash=cash, held=held, replayed=True, message="duplicato")
 
     # Per i BUY verifica su users fuori dal lock DB che l'account sia ancora ACTIVE.
@@ -195,6 +200,7 @@ def apply_order_command(cmd: dict) -> dict:
         if done is not None:
             _validate_replay(done, user_id, symbol, side, qty, price)
             logger.info("order=%s duplicato -> replay (%s)", done.order_id, done.status)
+            PORTFOLIO_MESSAGES_DISCARDED_DUPLICATE_TOTAL.inc()
             return _build_result(cmd, status=done.status, cash=pf.cash, held=held, replayed=True, message="duplicato")
 
         if side == "BUY":
@@ -335,6 +341,8 @@ class PortfolioKafkaWorker:
                     logger.warning("Errore consumer Kafka: %s", err)
                     self._stop.wait(timeout=1.0)
                     continue
+
+                PORTFOLIO_MESSAGES_RECEIVED_TOTAL.inc()
 
                 rid = _extract_request_id(msg.headers())
                 token = request_id_var.set(rid)
