@@ -84,7 +84,7 @@ Un relay background in `orders` preleva gli eventi `outbox_events` (`SELECT ... 
 
 | Aspetto | Configurazione |
 |---|---|
-| Broker | `apache/kafka:latest` in modalita' KRaft single-node con volume persistente `kafka-data` (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`) |
+| Broker | `apache/kafka:4.4.0` in modalita' KRaft single-node con volume persistente `kafka-data` (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`) |
 | Creazione topic | Container one-shot `kafka-init` (`orders.commands` e `orders.results`, `4` partizioni, `replication-factor=1`) |
 | Chiave di partizionamento | `user_id` (mantiene l'ordine di pubblicazione per ciascun portafoglio) |
 | Consumer groups | `portfolio` (su `orders.commands`) e `orders` (su `orders.results`) |

@@ -205,7 +205,7 @@ class PriceCollector:
                             self.settings.twelve_data_credits_per_day,
                             extra={"symbol": sym},
                         )
-                        return "deferred_quota"
+                        return "Limite crediti giornaliero raggiunto"
 
                     end_d = self.current_ny_date()
                     start_d = end_d - timedelta(days=self.settings.twelve_data_history_days)
@@ -223,14 +223,15 @@ class PriceCollector:
                     sym_res = batch_res.per_symbol.get(sym)
                     now = self.current_utc()
                     if sym_res is None:
+                        err_msg = batch_res.error_message or "Risposta mancante da Twelve Data"
                         self._upsert_symbol_state(
                             db,
                             sym,
                             status="pending_history",
                             last_attempt_at=now,
-                            last_error=batch_res.error_message or "Risposta mancante",
+                            last_error=err_msg,
                         )
-                        return "error"
+                        return err_msg
 
                     if sym_res.status == "invalid":
                         self._upsert_symbol_state(
@@ -275,17 +276,18 @@ class PriceCollector:
                         )
                         return "no_data"
 
+                    err_msg = sym_res.error or batch_res.error_message or "Errore recupero storico"
                     self._upsert_symbol_state(
                         db,
                         sym,
                         status="pending_history",
                         last_attempt_at=now,
-                        last_error=sym_res.error or batch_res.error_message or "Errore recupero storico",
+                        last_error=err_msg,
                     )
-                    return "error"
-        except Exception:
+                    return err_msg
+        except Exception as exc:
             logger.exception("Errore inatteso nel recupero storico iniziale per %s", sym, extra={"symbol": sym})
-            return "error"
+            return f"Errore interno: {type(exc).__name__}"
         finally:
             run_id_var.reset(token)
 

@@ -4,6 +4,6 @@ sqlalchemy==2.1.9
 psycopg[binary]==3.3.6
 pydantic[email]==2.14.1
 httpx==0.29.0
-confluent-kafka>=2.16.0,<3.0
-pybreaker>=1.4.0,<2.0
-prometheus-client>=0.21.0,<1.0
+confluent-kafka==2.16.2
+pybreaker==1.4.1
+prometheus-client==0.27.0

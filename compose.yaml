@@ -127,7 +127,7 @@ services:
     restart: on-failure
 
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:4.4.0
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -142,7 +142,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_LOG_DIRS: /var/lib/kafka/data
-      KAFKA_CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
     volumes:
       - kafka-data:/var/lib/kafka/data
     networks:
@@ -156,7 +156,7 @@ services:
     restart: on-failure
 
   kafka-init:
-    image: apache/kafka:latest
+    image: apache/kafka:4.4.0
     depends_on:
       kafka:
         condition: service_healthy

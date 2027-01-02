@@ -1,7 +1,7 @@
 # Python virtual environment
 .venv/**
 .env
-_pycache__/
+__pycache__/
 *.pyc
 
 .vscode/
@@ -11,3 +11,4 @@ _pycache__/
 
 /market-data/tests/
 /note
+/k8s/secret.yaml
